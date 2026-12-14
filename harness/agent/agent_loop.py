@@ -35,7 +35,10 @@ def _problem(action: Any, snapshot: Snapshot, route: Mapping[str, Any]) -> str:
         return "không dùng done: hệ thống tự nhận biết khi xong phòng, hãy chọn thao tác tiếp theo"
     if kind == "set_lock_wheels":
         code = str(action.get("code") or "").strip()
-        return "" if len(code) == 3 and code.isdigit() else "set_lock_wheels cần code gồm đúng 3 chữ số"
+        if len(code) != 3 or not code.isdigit():
+            return "set_lock_wheels cần code gồm đúng 3 chữ số"
+        wheels_visible = any("bánh số" in str(r.get("name") or "").lower() for r in snapshot.get("refs") or [])
+        return "" if wheels_visible else "chưa thấy các bánh số, hãy mở hộp khoá trước rồi mới gọi set_lock_wheels"
     if kind == "visual_triage_shelf":
         return "" if route.get("use_visual_decision") else "visual_triage_shelf chỉ dùng khi use_visual_decision=true"
     if kind == "request_handoff":
