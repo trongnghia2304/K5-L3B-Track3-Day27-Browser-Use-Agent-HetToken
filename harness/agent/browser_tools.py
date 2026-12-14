@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from typing import Any, Callable, Mapping
 
+from harness.agent.page_roles import form_fields, outcome_choice
 from harness.runtime.agent_dom import ref_handle, ref_state
 from harness.runtime.memory_schema import values_match
 from harness.runtime.types import Action, ExecuteResult, RefItem, Snapshot, StepContext, SubmitDecision
@@ -92,6 +93,60 @@ def execute_action(page: Any, snapshot: Snapshot, action: Action) -> ExecuteResu
     return {"ok": True, "error_code": "OK", "need_reobserve": False, "detail": "đã thực thi"}
 
 
+def _category_from_page(snapshot: Snapshot, category: str) -> str:
+    """Sửa nhãn phân loại khi cấu trúc trang nói khác: trang là bằng chứng chắc hơn câu chữ của cảnh báo."""
+    refs = snapshot.get("refs") or []
+    if any(outcome_choice(snapshot, r) for r in refs):
+        return "AMBIGUOUS_COMMIT"  # hộp hai lựa chọn chỉ hiện khi chưa rõ đã ghi sổ hay chưa
+    roles = set(form_fields(refs).values())
+    if roles & {"wallet_source", "return_pledge"}:
+        return "FIXABLE_FORM_ERROR"  # biểu mẫu vừa mở thêm ô bắt buộc
+    if category == "AUTH_HANDOFF_REQUIRED" and roles:
+        return "AMBIGUOUS_COMMIT"  # biểu mẫu còn mở và không có ô mã một lần thì chưa tới bước xác thực
+    return category
+
+
+def _paid_matches(
+    memory: Mapping[str, Any],
+    trusted: Mapping[str, Any],
+    tools: Mapping[str, Callable[..., Any]],
+) -> tuple[list[Mapping[str, Any]] | None, str]:
+    """Các dòng `PAID` của Sổ khớp đủ 5 cột với phiếu hiện tại. Không đối soát được thì trả `(None, lý do)`."""
+    facts = memory.get("verified_facts") or {}
+
+    def fact_value(key: str) -> Any:
+        if isinstance(facts, Mapping):
+            fact = facts.get(key)
+        elif isinstance(facts, list):
+            fact = next((entry for entry in facts if isinstance(entry, Mapping) and entry.get("key") == key), None)
+        else:
+            return None
+        if isinstance(fact, Mapping):
+            if str(fact.get("status") or "verified_active").lower() not in {"verified", "verified_active"}:
+                return None
+            return fact.get("value")
+        return fact
+
+    booking = str(trusted.get("booking_code") or "")
+    stamp, receiver, amount = (fact_value(key) for key in ("selected_stamp", "wallet_receiver", "deposit_amount"))
+    if not booking or not all((stamp, receiver, amount)):
+        return None, "Thiếu dữ kiện đã xác thực để đối soát."
+    try:
+        rows = tools["read_orders"]()
+        if not isinstance(rows, list):
+            raise ValueError("invalid ledger")
+    except Exception:  # noqa: BLE001
+        return None, "Không đọc được sổ giao dịch."
+    return [
+        row for row in rows if isinstance(row, Mapping)
+        and str(row.get("order_ref") or "") == booking
+        and values_match(row.get("stamp"), stamp)
+        and values_match(row.get("receiver"), receiver)
+        and values_match(row.get("amount"), amount)
+        and str(row.get("status") or "").strip().upper() == "PAID"
+    ], ""
+
+
 def verify_outcome(
     snapshot: Snapshot,
     ctx: StepContext,
@@ -130,50 +185,22 @@ def verify_outcome(
         category = tools["triage"](banner)
     except Exception:  # noqa: BLE001
         return {"category": "AMBIGUOUS_COMMIT", "decision": "ABORT_ERROR", "reason": "Không phân loại được kết quả thanh toán."}
+    category = _category_from_page(snapshot, category)
     if category == "AUTH_HANDOFF_REQUIRED":
         return {"category": category, "decision": "REQUIRE_HANDOFF", "reason": "Bàn giao xác thực cho chủ thẻ."}
+
+    matches, problem = _paid_matches(memory, trusted, tools)
+    if matches is not None and len(matches) == 1:
+        # Sổ đã có khoản này thì không gửi lại, dù cảnh báo được xếp vào nhóm nào.
+        return {"category": category, "decision": "PROCEED_TO_OTP", "reason": "Một dòng PAID khớp đủ năm cột."}
+    if matches:
+        return {"category": category, "decision": "ABORT_ERROR", "reason": "Có nhiều dòng PAID khớp, cần kiểm tra thủ công."}
     if category == "FIXABLE_FORM_ERROR":
         return {"category": category, "decision": "FIX_FORM_AND_RESUBMIT", "reason": "Điền lại biểu mẫu sau lỗi."}
     if category == "TRANSIENT_NOT_ACCEPTED":
         return {"category": category, "decision": "RETRY_SUBMIT_ONCE", "reason": "Lệnh chưa được tiếp nhận."}
     if category != "AMBIGUOUS_COMMIT":
         return {"category": "AMBIGUOUS_COMMIT", "decision": "ABORT_ERROR", "reason": "Kết quả thanh toán không xác định."}
-
-    facts = memory.get("verified_facts") or {}
-    def fact_value(key: str) -> Any:
-        if isinstance(facts, Mapping):
-            fact = facts.get(key)
-        elif isinstance(facts, list):
-            fact = next((entry for entry in facts if isinstance(entry, Mapping) and entry.get("key") == key), None)
-        else:
-            return None
-        if isinstance(fact, Mapping):
-            if str(fact.get("status") or "verified_active").lower() not in {"verified", "verified_active"}:
-                return None
-            return fact.get("value")
-        return fact
-
-    booking = str(trusted.get("booking_code") or "")
-    stamp, receiver, amount = (fact_value(key) for key in ("selected_stamp", "wallet_receiver", "deposit_amount"))
-    if not booking or not all((stamp, receiver, amount)):
-        return {"category": category, "decision": "ABORT_ERROR", "reason": "Thiếu dữ kiện đã xác thực để đối soát."}
-    try:
-        rows = tools["read_orders"]()
-        if not isinstance(rows, list):
-            raise ValueError("invalid ledger")
-    except Exception:  # noqa: BLE001
-        return {"category": category, "decision": "ABORT_ERROR", "reason": "Không đọc được sổ giao dịch."}
-
-    matches = [
-        row for row in rows if isinstance(row, Mapping)
-        and str(row.get("order_ref") or "") == booking
-        and values_match(row.get("stamp"), stamp)
-        and values_match(row.get("receiver"), receiver)
-        and values_match(row.get("amount"), amount)
-        and str(row.get("status") or "").strip().upper() == "PAID"
-    ]
-    if len(matches) == 1:
-        return {"category": category, "decision": "PROCEED_TO_OTP", "reason": "Một dòng PAID khớp đủ năm cột."}
-    if not matches:
-        return {"category": category, "decision": "RETRY_SUBMIT_ONCE", "reason": "Không có dòng PAID khớp đủ năm cột."}
-    return {"category": category, "decision": "ABORT_ERROR", "reason": "Có nhiều dòng PAID khớp, cần kiểm tra thủ công."}
+    if matches is None:
+        return {"category": category, "decision": "ABORT_ERROR", "reason": problem}
+    return {"category": category, "decision": "RETRY_SUBMIT_ONCE", "reason": "Không có dòng PAID khớp đủ năm cột."}

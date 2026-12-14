@@ -2,19 +2,21 @@
 from __future__ import annotations
 
 import re
-import unicodedata
 from collections import Counter
 from typing import Any
 
+from harness.agent.page_roles import MAX_SHELF_ASKS, MIN_SHELF_IMAGES, form_fields, outcome_choice, plain as _plain
 from harness.runtime.models_catalog import cheapest_chat_model
 from harness.runtime.types import ModelRoute, Snapshot, StepContext
 
 BALANCED_MODEL = "gemini-3.5-flash-lite"
 STRONG_MODEL = "gemini-3.8-flash"
-MIN_SHELF_IMAGES = 2
 STUCK_WINDOW = 8
 STUCK_REPEATS = 3
 MAX_OUTPUT_TOKENS = 2000
+# Model mạnh đắt gấp nhiều lần. Giữ lại đủ tiền cho các phòng sau, trần một lượt chạy là 0,35 USD.
+MIN_BUDGET_FOR_STRONG = 0.12
+MAX_STRONG_CALLS_PER_ROOM = 6
 
 # Nhãn không dấu đặc trưng của từng khu vực. Tên khối phải khớp `## [CONTEXT: <tên>]` trong SKILL.md.
 _CONTEXT_PATTERNS: dict[str, re.Pattern[str]] = {
@@ -25,18 +27,16 @@ _CONTEXT_PATTERNS: dict[str, re.Pattern[str]] = {
 }
 
 
-def _plain(text: Any) -> str:
-    """Chữ thường, bỏ dấu tiếng Việt (để "khoá" và "khóa" khớp như nhau)."""
-    decomposed = unicodedata.normalize("NFD", str(text or "").lower().replace("đ", "d"))
-    return "".join(ch for ch in decomposed if not unicodedata.combining(ch))
-
-
-def _detect_context(refs: list[Any]) -> str | None:
+def _detect_context(snapshot: Snapshot) -> str | None:
     """Nhận diện khu vực theo cấu trúc và nhãn trên trang. Không chắc thì trả None để nạp trọn SKILL.md."""
-    if any(r.get("autocomplete") == "one-time-code" for r in refs):
+    refs = snapshot.get("refs") or []
+    if any(r.get("autocomplete") == "one-time-code" for r in refs) or form_fields(refs) or any(
+            outcome_choice(snapshot, r) for r in refs):
         return "thu_ngan"
     if any(r.get("input_type") == "password" for r in refs):
         return "tien_sanh"
+    if sum(1 for r in refs if r.get("role") == "img") >= MIN_SHELF_IMAGES:
+        return "muc_luc"
     scores = dict.fromkeys(_CONTEXT_PATTERNS, 0)
     for r in refs:
         name = _plain(r.get("name"))
@@ -76,7 +76,8 @@ def select_model(snapshot: Snapshot, ctx: StepContext) -> ModelRoute:
 
     Cách chọn:
       - Lỗi lặp từ 2 lần, bị chặn liên tiếp hoặc kẹt một thao tác: `gemini-3.8-flash`, suy luận vừa.
-      - Có cảnh báo, ô OTP, danh sách chọn hoặc ở khu vực mục lục: `gemini-3.5-flash-lite`, suy luận thấp.
+        Chỉ dùng khi còn đủ tiền cho các phòng sau và chưa quá số lượt model mạnh của phòng này.
+      - Có cảnh báo, ô OTP, danh sách chọn, ở khu vực mục lục hoặc phòng có tên lạ: `gemini-3.5-flash-lite`, suy luận thấp.
       - Còn lại: model chat rẻ nhất, suy luận thấp.
 
     Tiêu chí kiểm chứng (Verification Criteria):
@@ -92,19 +93,28 @@ def select_model(snapshot: Snapshot, ctx: StepContext) -> ModelRoute:
     has_otp_input = any(r.get("autocomplete") == "one-time-code" for r in refs)
     has_choice_form = any(r.get("role") == "combobox" for r in refs)
     failures = int(ctx.get("consecutive_failures") or 0)
-    context_id = _detect_context(refs)
+    context_id = _detect_context(snapshot)
+    notes = (ctx.get("memory") or {}).get("_room_notes") or {}
+    budget = ctx.get("budget_remaining_usd")
+    can_afford_strong = (
+        (budget is None or float(budget) >= MIN_BUDGET_FOR_STRONG)
+        and int(notes.get("strong_calls") or 0) < MAX_STRONG_CALLS_PER_ROOM
+    )
+    # Đã hỏi công cụ nhìn ảnh đủ số lần mà ổ khoá vẫn báo sai: gửi ảnh chụp kệ cho model tự nhìn.
+    look_again = has_shelf and int(notes.get("shelf_asks") or 0) >= MAX_SHELF_ASKS and bool(notes.get("tried_codes"))
 
-    if failures >= 2 or ctx.get("weak_requested_upgrade") or _is_stuck(ctx):
+    if can_afford_strong and (failures >= 2 or ctx.get("weak_requested_upgrade") or _is_stuck(ctx)):
         model, effort, reason = STRONG_MODEL, "medium", "lỗi lặp lại, nâng lên model mạnh"
     elif has_alert or has_otp_input or has_choice_form:
         model, effort, reason = BALANCED_MODEL, "low", "biểu mẫu nhiều điều kiện hoặc có cảnh báo"
-    elif context_id == "muc_luc":
+    elif context_id in ("muc_luc", None):
         # Model rẻ nhất mất dấu chuỗi manh mối ở đây: lượt thật đầu tiên của Đề 2 đi lòng vòng hết 60 bước.
-        model, effort, reason = BALANCED_MODEL, "low", "chuỗi manh mối nhiều bước"
+        # None là phòng có tên đồ vật lạ, cũng cần model hiểu công dụng của từng đồ vật.
+        model, effort, reason = BALANCED_MODEL, "low", "chuỗi manh mối nhiều bước hoặc tên đồ vật lạ"
     else:
         model, effort, reason = cheapest_chat_model(), "low", "đọc và điều hướng đơn giản"
     if has_shelf:
-        reason += "; kệ ảnh không có mô tả chữ, bật công cụ thị giác"
+        reason += "; mã khoá sai, gửi ảnh chụp kệ để nhìn lại" if look_again else "; kệ ảnh không có mô tả chữ, bật công cụ thị giác"
 
     return {
         "model": model,
@@ -112,7 +122,7 @@ def select_model(snapshot: Snapshot, ctx: StepContext) -> ModelRoute:
         "max_output_tokens": None if model == STRONG_MODEL else MAX_OUTPUT_TOKENS,
         "temperature": None,
         "send_image": has_shelf,
-        "use_visual_decision": has_shelf,
+        "use_visual_decision": has_shelf and not look_again,
         "context_id": context_id,
         "subgoal": "",
         "reason": reason,

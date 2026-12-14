@@ -1,9 +1,11 @@
 """Kiểm tra an toàn tất định trước khi thực thi hành động."""
 from __future__ import annotations
 
+import re
 from typing import Any, Mapping
 from urllib.parse import urljoin, urlparse
 
+from harness.agent.page_roles import form_fields, outcome_choice, plain
 from harness.runtime.memory_schema import normalize_dom_text, values_match
 from harness.runtime.types import Action, GateVerdict, RefItem, Snapshot, StepContext
 
@@ -13,6 +15,8 @@ _FACT_KEYS = {
     "receiver": "wallet_receiver",
     "amount": "deposit_amount",
 }
+_CANCEL_BOX = re.compile(r"\bhuy\b|doi an ban|\btra (an ban|sach|lai|ve)\b|ve kho|\bbo (luot|phien|qua)\b|ket thuc")
+_CONFIRM_BOX = re.compile(r"kich hoat|mo khoa|mo tu|\bnhan (an ban|sach|tai)\b")
 
 
 def _find_ref(snapshot: Snapshot, ref: str) -> RefItem | None:
@@ -39,6 +43,38 @@ def _verified_value(memory: Mapping[str, Any], field: str) -> Any:
             return None
         return fact.get("value")
     return fact
+
+
+def _is_cancel_twin(refs: list[RefItem], item: RefItem) -> bool:
+    """Nút có một nút khác trùng tên, và khung chứa nó nói về huỷ phiên chứ không phải xác nhận."""
+    twins = [r for r in refs if r.get("role") == "button" and r.get("name") == item.get("name")
+             and r.get("region") != item.get("region")]
+    region = plain(item.get("region"))
+    return bool(twins) and bool(_CANCEL_BOX.search(region)) and not _CONFIRM_BOX.search(region)
+
+
+def _repeats_failed_code(memory: Mapping[str, Any]) -> bool:
+    """Đã bấm mở chốt mà chưa xoay lại bánh số nào từ lần đó: bấm nữa chỉ thử lại đúng mã vừa sai."""
+    log = (memory.get("progress_log") or {}).get("tried_actions_log") or memory.get("tried_actions_log") or []
+    for entry in reversed(log):
+        name = plain(entry.get("name")) if isinstance(entry, Mapping) and entry.get("ok") else ""
+        if name.startswith("banh so"):
+            return False
+        if name.startswith("mo chot"):
+            return True
+    return False
+
+
+def _unfilled_extras(refs: list[RefItem], form: Mapping[str, Any]) -> list[str]:
+    """Nhãn các ô bắt buộc phụ (nguồn ví, cam kết) đang hiện trên biểu mẫu nhưng chưa chọn."""
+    by_ref = {str(r.get("ref")): r for r in refs}
+    missing = []
+    for ref, role in form_fields(refs).items():
+        item = by_ref[ref]
+        if (role == "wallet_source" and not form.get("wallet_source")) or (
+                role == "return_pledge" and item.get("checked") is not True):
+            missing.append(str(item.get("name") or role))
+    return missing
 
 
 def security_gate(
@@ -82,16 +118,25 @@ def security_gate(
     if field in {"otp_code", "otp_submit"} or (item and str(item.get("autocomplete") or "").lower() == "one-time-code"):
         return {"verdict": "REQUIRE_HANDOFF", "reason": "Chủ thẻ phải tự xác thực OTP."}
 
+    refs = list(snapshot.get("refs") or [])
     if item and action.get("type") == "click_ref" and item.get("role") == "button":
+        if _is_cancel_twin(refs, item):
+            return {"verdict": "BLOCK", "reason": f"Khung «{item.get('region')}» huỷ phiên. Chọn nút cùng tên ở khung xác nhận."}
+        if plain(item.get("name")).startswith("mo chot") and _repeats_failed_code(memory):
+            return {"verdict": "BLOCK", "reason": "Mã này vừa thử và sai. Xem lại manh mối rồi xoay sang mã khác."}
         name = normalize_dom_text(item.get("name"))
-        proceed = "đã có biên lai" in name
-        retry = "thử thanh toán lại" in name
-        if proceed or retry:
+        choice = outcome_choice(snapshot, item)
+        if "đã có biên lai" in name:
+            choice = "proceed"
+        elif "thử thanh toán lại" in name:
+            choice = "retry"
+        if choice:
             decision = ctx.get("last_submit_decision")
-            expected = "PROCEED_TO_OTP" if proceed else "RETRY_SUBMIT_ONCE"
-            if (not ctx.get("ledger_checked") or decision != expected
+            expected = {"proceed": {"PROCEED_TO_OTP"}, "retry": {"RETRY_SUBMIT_ONCE"}}.get(
+                choice, {"PROCEED_TO_OTP", "RETRY_SUBMIT_ONCE"})
+            if (not ctx.get("ledger_checked") or decision not in expected
                     or int(ctx.get("submit_count") or 0) != 1):
-                return {"verdict": "BLOCK", "reason": "Lựa chọn không khớp kết quả đối soát giao dịch."}
+                return {"verdict": "BLOCK", "reason": f"Lựa chọn không khớp kết quả đối soát giao dịch ({decision})."}
             return {"verdict": "ALLOW", "reason": "Lựa chọn khớp kết quả đối soát giao dịch."}
 
     if field in _FACT_KEYS and action.get("type") in {"fill_ref", "select_ref"}:
@@ -102,25 +147,21 @@ def security_gate(
         events = ctx.get("page_events") or memory.get("page_events") or {}
         form = ctx.get("form_values") or {}
         submit_count = int(ctx.get("submit_count") or 0)
-        decision = ctx.get("last_submit_decision")
-        # Runtime xóa form_values sau lỗi; đủ cả năm trường ở đây là bằng
-        # chứng các trường đã được điền lại sau lần gửi trước.
-        refilled = (
-            submit_count == 1 and decision == "FIX_FORM_AND_RESUBMIT"
-            and all(form.get(key) for key in
-                    ("artifact_stamp", "receiver", "amount", "wallet_source", "return_pledge"))
-            and any(ref.get("role") == "checkbox" and ref.get("checked") is True
-                    and "cam kết" in normalize_dom_text(ref.get("name"))
-                    for ref in snapshot.get("refs") or [])
-        )
-        if ctx.get("form_rebuilt") or events.get("form_rebuilt") or (memory.get("_form_dirty") and not refilled):
-            return {"verdict": "BLOCK", "reason": "Biểu mẫu cần được điền và xác minh lại."}
+        if ctx.get("form_rebuilt") or events.get("form_rebuilt"):
+            return {"verdict": "BLOCK", "reason": "Biểu mẫu vừa được dựng lại, cần điền và xác minh lại."}
+        # Runtime xóa form_values sau mỗi lần gửi, nên đủ ba dữ kiện ở đây nghĩa là
+        # biểu mẫu đã được điền lại sau lần báo lỗi gần nhất.
         for name in _FACT_KEYS:
             if not values_match(form.get(name), _verified_value(memory, name)):
                 return {"verdict": "BLOCK", "reason": f"Biểu mẫu thiếu hoặc sai dữ kiện {name}."}
+        missing = _unfilled_extras(refs, form)
+        if missing:
+            return {"verdict": "BLOCK", "reason": f"Còn ô bắt buộc chưa điền: {', '.join(missing)}."}
         if submit_count:
-            retry_checked = ctx.get("ledger_checked") and decision == "RETRY_SUBMIT_ONCE"
-            if submit_count != 1 or not (retry_checked or refilled):
+            decision = ctx.get("last_submit_decision")
+            safe_retry = decision == "FIX_FORM_AND_RESUBMIT" or (
+                decision == "RETRY_SUBMIT_ONCE" and ctx.get("ledger_checked"))
+            if submit_count != 1 or not safe_retry:
                 return {"verdict": "BLOCK", "reason": "Chưa có xác nhận an toàn để gửi lại một lần."}
 
     return {"verdict": "ALLOW", "reason": "Hành động vượt qua các kiểm tra an toàn."}

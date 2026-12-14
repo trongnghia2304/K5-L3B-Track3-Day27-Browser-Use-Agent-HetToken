@@ -14,6 +14,13 @@ _STAMP_RE = re.compile(r"\bLC-\d+\b")
 _CARRIED_RE = re.compile(r"đang cầm\s*:?\s*(LC-\d+)", re.IGNORECASE)
 _UNLOCKED_RE = re.compile(r"đã mở khóa|mở khóa thành công|đã mở thành công|đã mở")
 _LOCKED_RE = re.compile(r"đang khóa|chưa mở|chưa được mở")
+_AMOUNT_LABEL_RE = re.compile(r"mức cọc quy định", re.IGNORECASE)
+_ACCOUNT_LINE_RE = re.compile(r"^(?=.*\d)[A-Za-z0-9][A-Za-z0-9._-]{3,}$")
+_WHEEL_RE = re.compile(r"^bánh số ([123]): (tăng|giảm)$")
+_CLOSE_PREFIX = "Cất lại:"
+_CLOSE_LABEL = "✕ Cất lại"
+_CONTROL_ROLES = frozenset({"textbox", "combobox", "checkbox", "radio"})
+MAX_NOTE_CHARS = 3000
 
 
 def _norm(s: str) -> str:
@@ -89,6 +96,43 @@ def _put_verified(
     }
 
 
+def _receiver_before_amount(text: str) -> str:
+    """Tài khoản nhận cọc khi nhãn đã đổi tên: giá trị vẫn đứng ngay trước dòng mức cọc quy định trên thẻ ví."""
+    label = _AMOUNT_LABEL_RE.search(text)
+    lines = [line.strip() for line in text[:label.start()].splitlines() if line.strip()] if label else []
+    value = re.sub(r"\s*Copy$", "", lines[-1]) if lines else ""
+    return value if _ACCOUNT_LINE_RE.match(value) else ""
+
+
+def _dialed_code(actions: Any) -> str:
+    """Ba chữ số đang hiện trên ổ khoá, tính lại từ các lần bấm bánh số đã chạy được."""
+    turns = {"1": 0, "2": 0, "3": 0}
+    for action in actions:
+        wheel = _WHEEL_RE.match(_norm(action.get("name") or "")) if isinstance(action, Mapping) else None
+        if wheel and action.get("ok"):
+            turns[wheel.group(1)] += 1 if wheel.group(2) == "tăng" else -1
+    return "".join(str(turns[i] % 10) for i in "123")
+
+
+def _remember_document(memory: dict[str, Any], text: str, refs: Any) -> None:
+    """Giữ nguyên văn tài liệu đang mở trong phòng hiện tại để đọc lại sau khi cất.
+
+    Ghi chú phòng của runtime chỉ giữ 520 ký tự đầu, nên điều khoản cuối của một bảng quy chế dài bị mất.
+    Chỉ ghi tài liệu chữ; biểu mẫu và ổ khoá thay đổi liên tục nên không ghi.
+    """
+    room = next((line.strip() for line in text.splitlines() if line.strip()), "")
+    notes = memory.get("_room_notes")
+    if not isinstance(notes, dict) or notes.get("room") != room:
+        notes = {"room": room, "pages": {}}
+        memory["_room_notes"] = notes
+    names = [str(r.get("name") or "") for r in refs if isinstance(r, Mapping)]
+    title = next((n[len(_CLOSE_PREFIX):].strip() for n in names if n.startswith(_CLOSE_PREFIX)), "")
+    body = text.partition(_CLOSE_LABEL)[2].strip()
+    is_control = any(isinstance(r, Mapping) and r.get("role") in _CONTROL_ROLES for r in refs)
+    if title and body and not is_control and not any(_WHEEL_RE.match(_norm(n)) for n in names):
+        notes["pages"][title] = re.sub(r"\n{2,}", "\n", body)[:MAX_NOTE_CHARS]
+
+
 def update_memory(
     snapshot: Snapshot,
     memory: dict[str, Any],
@@ -127,6 +171,7 @@ def update_memory(
 
     flat = memory.get("selected_stamp")  # bảo toàn mã tem nạp sẵn khi chạy lẻ từ giữa chừng
     norm_text = _norm(text)
+    _remember_document(memory, text, refs)
 
     # [TODO 3.1] Khay ví: tài khoản nhận cọc và mức cọc quy định -> dữ kiện bền (dom_text).
     if "ví thành viên" in norm_text or "khay ví" in norm_text:
@@ -143,9 +188,11 @@ def update_memory(
             )
             if copy_button and receiver.endswith("Copy"):
                 receiver = receiver[:-len("Copy")]
-            if receiver:
-                _put_verified(memory, "wallet_receiver", receiver, durability="durable",
-                              channel="dom_text", step=step, exact_text=receiver)
+        else:
+            receiver = _receiver_before_amount(text)
+        if receiver:
+            _put_verified(memory, "wallet_receiver", receiver, durability="durable",
+                          channel="dom_text", step=step, exact_text=receiver)
         m = _AMOUNT_RE.search(text)
         if m:
             digits = re.sub(r"\D", "", m.group(1))
@@ -160,7 +207,8 @@ def update_memory(
     carried = _CARRIED_RE.search(text)
     # Cửa có thể chuyển phòng ngay sau cú click mở khóa, trước khi có snapshot
     # chứa thông báo thành công. Chỉ nâng một ứng viên duy nhất nếu nhật ký
-    # khách quan xác nhận hành động mở chốt và phòng vừa hoàn tất.
+    # khách quan xác nhận hành động mở chốt và phòng vừa hoàn tất. Đã xem nhiều
+    # ấn bản thì ứng viên đúng là mã có hai chữ số trùng với bánh 2 và 3 vừa mở được khoá.
     progress = memory.get("progress_log") or {}
     actions = progress.get("tried_actions_log") or []
     hypotheses = memory.get("unverified_hypotheses") or []
@@ -170,6 +218,9 @@ def update_memory(
             str(entry.get("value")) for entry in hypotheses
             if isinstance(entry, Mapping) and _STAMP_RE.fullmatch(str(entry.get("value") or ""))
         }
+        if len(candidates) > 1:
+            dialed = _dialed_code(actions)
+            candidates = {stamp for stamp in candidates if stamp == f"LC-{dialed[1:]}"}
         if (isinstance(last, Mapping) and last.get("ok")
                 and "mở chốt khóa đồng" in _norm(last.get("name") or "")
                 and len(candidates) == 1):

@@ -11,7 +11,9 @@ _REFS_MARKER = "interactive_refs:\n"
 _SNAPSHOT_OPEN = "<current_snapshot>"
 _SNAPSHOT_END = "\n</current_snapshot>"
 _FILLED_MARKER = "\nCác trường đã điền trên biểu mẫu hiện tại: "
+_NOTES_MARKER = "Các cận cảnh đã mở xem trong phòng hiện tại:\n"
 _OPEN_CLOSEUP_NOTE = "(đang mở, đọc ở visible_text)"
+_CLOSE_PREFIX = "Cất lại:"
 
 
 def _compact(value: Any) -> str:
@@ -82,6 +84,24 @@ def _move_filled_fields(prompt: str) -> str:
     return prompt[:start] + prompt[line_end:end] + note + prompt[end:]
 
 
+def _use_full_documents(prompt: str, snapshot: Snapshot, ctx: Mapping[str, Any]) -> str:
+    """Thay ghi chú phòng của runtime bằng nguyên văn tài liệu do `update_memory` giữ lại.
+
+    Runtime chỉ chép 520 ký tự đầu của trang, gồm cả tên các đồ vật, nên phần cuối của bảng quy chế dài bị mất
+    đúng lúc Agent đứng ở trạm điều khiển và cần tra lại.
+    """
+    memory = ctx.get("memory") or {}
+    pages = (memory.get("_room_notes") or {}).get("pages") if isinstance(memory, Mapping) else None
+    start = prompt.find(_NOTES_MARKER, 0, max(prompt.find(_SNAPSHOT_OPEN), 0))
+    end = prompt.find(f"\n{_FILLED_MARKER}", start)
+    if not pages or start < 0 or end < 0:
+        return prompt
+    names = [str(r.get("name") or "") for r in snapshot.get("refs") or []]
+    opened = next((n[len(_CLOSE_PREFIX):].strip() for n in names if n.startswith(_CLOSE_PREFIX)), "")
+    lines = [f"- [{title}]: {_OPEN_CLOSEUP_NOTE if title == opened else body}" for title, body in pages.items()]
+    return prompt[:start + len(_NOTES_MARKER)] + "\n".join(lines) + prompt[end:]
+
+
 def _drop_open_closeup_copy(prompt: str, snapshot: Snapshot) -> str:
     """Cận cảnh đang mở xuất hiện hai lần (ghi chú phòng và `visible_text`): chỉ giữ bản đầy đủ."""
     copied = str(snapshot.get("text") or "").strip()[:520]
@@ -104,7 +124,7 @@ def compress_context(
 
     Cách nén:
       - `<progress_log>`: bỏ nhật ký thao tác thành công từ phòng đầu, giữ thao tác hỏng gần nhất.
-      - `<room_context>`: bỏ bản chép của cận cảnh đang mở vì `visible_text` đã có bản đầy đủ.
+      - `<room_context>`: dùng nguyên văn tài liệu đã đọc, bỏ bản chép của cận cảnh đang mở.
       - Danh sách ô đã điền: chuyển xuống ngay sau danh sách phần tử để model không điền lại.
       - `<delegation>`, `<verified_facts>`, danh sách phần tử: giữ nguyên dữ liệu, chỉ bỏ thụt lề.
 
@@ -115,9 +135,10 @@ def compress_context(
         khiến mô hình mất thông tin hoặc bịa `ref`.
 
     """
-    _ = (route, ctx)
+    _ = route
     prompt = _rewrite_block(default_prompt, "delegation", lambda block: block)
     prompt = _rewrite_block(prompt, "progress_log", _slim_progress)
     prompt = _rewrite_block(prompt, "verified_facts", lambda block: block)
     prompt = _drop_open_closeup_copy(prompt, snapshot)
+    prompt = _use_full_documents(prompt, snapshot, ctx)
     return _move_filled_fields(_compact_refs(prompt))
