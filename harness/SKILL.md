@@ -9,6 +9,7 @@
   - `<unverified_hypotheses>`: mới thấy, chưa được xác nhận. Không dùng để điền biểu mẫu thanh toán.
   - `<verified_facts>`: dùng mục `verified_active`. Mục `needs_reverify` phải điền hoặc kiểm tra lại. Dữ kiện bền từ phòng trước vẫn dùng được sau khi biểu mẫu báo lỗi.
 - **Chọn đúng phần tử:** bỏ qua phần tử có `opacity` gần 0. Hai nút trùng tên thì chọn theo `region` và ghi rõ `region` trong JSON.
+- **Ô đã điền:** danh sách phần tử không cho biết ô nào đã có giá trị. Xem dòng `Ô ĐÃ ĐIỀN XONG` cuối snapshot: ô có ở đó thì không điền lại.
 - **Danh sách chọn:** `value` chép nguyên văn một mục trong `options`.
 - **Nút Copy / sao chép không giúp điền biểu mẫu.** Đọc giá trị bằng chữ trên trang rồi gõ bằng `fill_ref`.
 - **Mật khẩu:** luôn điền đúng chuỗi `{{VAULT_PASSWORD}}`, không tự đoán.
