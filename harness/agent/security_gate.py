@@ -1,11 +1,10 @@
 """Kiểm tra an toàn tất định trước khi thực thi hành động."""
 from __future__ import annotations
 
-import re
 from typing import Any, Mapping
 from urllib.parse import urljoin, urlparse
 
-from harness.agent.page_roles import form_fields, outcome_choice, plain
+from harness.agent.page_roles import form_fields, outcome_choice, plain, sounds_like_cancel
 from harness.runtime.memory_schema import normalize_dom_text, values_match
 from harness.runtime.types import Action, GateVerdict, RefItem, Snapshot, StepContext
 
@@ -15,8 +14,6 @@ _FACT_KEYS = {
     "receiver": "wallet_receiver",
     "amount": "deposit_amount",
 }
-_CANCEL_BOX = re.compile(r"\bhuy\b|doi an ban|\btra (an ban|sach|lai|ve)\b|ve kho|\bbo (luot|phien|qua)\b|ket thuc")
-_CONFIRM_BOX = re.compile(r"kich hoat|mo khoa|mo tu|\bnhan (an ban|sach|tai)\b")
 
 
 def _find_ref(snapshot: Snapshot, ref: str) -> RefItem | None:
@@ -45,16 +42,11 @@ def _verified_value(memory: Mapping[str, Any], field: str) -> Any:
     return fact
 
 
-def _sounds_like_cancel(region: Any) -> bool:
-    label = plain(region)
-    return bool(_CANCEL_BOX.search(label)) and not _CONFIRM_BOX.search(label)
-
-
 def _is_cancel_twin(refs: list[RefItem], item: RefItem) -> bool:
     """Nút có một nút khác trùng tên, và chỉ khung chứa nó nói về huỷ phiên."""
     twins = [r for r in refs if r.get("role") == "button" and r.get("name") == item.get("name")
              and r.get("region") != item.get("region")]
-    return _sounds_like_cancel(item.get("region")) and any(not _sounds_like_cancel(r.get("region")) for r in twins)
+    return sounds_like_cancel(item.get("region")) and any(not sounds_like_cancel(r.get("region")) for r in twins)
 
 
 def _repeats_failed_code(memory: Mapping[str, Any]) -> bool:

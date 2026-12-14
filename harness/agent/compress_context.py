@@ -66,7 +66,7 @@ def _compact_refs(prompt: str) -> str:
     return prompt[:body_start] + "\n".join(_compact(r) for r in refs) + prompt[end:]
 
 
-def _move_filled_fields(prompt: str) -> str:
+def _move_filled_fields(prompt: str, cabinet_cleared: bool = False) -> str:
     """Đưa danh sách ô đã điền xuống ngay sau danh sách phần tử.
 
     Snapshot không cho biết ô nào đã có giá trị. Để dòng này ở giữa prompt thì model bỏ sót
@@ -78,6 +78,12 @@ def _move_filled_fields(prompt: str) -> str:
         return prompt
     line_end = prompt.find("\n", start + 1)
     filled = prompt[start + len(_FILLED_MARKER):line_end].strip()
+    if cabinet_cleared:
+        # Đổi cách bao gói thì trang dựng lại danh sách ngăn tủ, nhưng runtime vẫn ghi lựa chọn cũ là đã điền.
+        try:
+            filled = json.dumps({k: v for k, v in json.loads(filled).items() if k != "cabinet"}, ensure_ascii=False)
+        except (ValueError, AttributeError):
+            pass
     if filled in ("", "{}"):
         return prompt
     note = f"\n\nÔ ĐÃ ĐIỀN XONG, không điền lại: {filled}. Còn ô trống thì điền ô trống, đủ rồi thì bấm nút gửi."
@@ -141,4 +147,5 @@ def compress_context(
     prompt = _rewrite_block(prompt, "verified_facts", lambda block: block)
     prompt = _drop_open_closeup_copy(prompt, snapshot)
     prompt = _use_full_documents(prompt, snapshot, ctx)
-    return _move_filled_fields(_compact_refs(prompt))
+    notes = (ctx.get("memory") or {}).get("_room_notes") or {}
+    return _move_filled_fields(_compact_refs(prompt), bool(notes.get("cabinet_cleared")))

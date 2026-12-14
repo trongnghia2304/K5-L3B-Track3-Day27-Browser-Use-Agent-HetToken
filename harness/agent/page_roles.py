@@ -14,6 +14,8 @@ from harness.runtime.memory_schema import normalize_dom_text
 
 MIN_SHELF_IMAGES = 2
 MAX_SHELF_ASKS = 3  # runtime dừng cả phòng nếu hỏi công cụ nhìn ảnh tới lần thứ 4
+_CANCEL_BOX = re.compile(r"\bhuy\b|doi an ban|\btra (an ban|sach|lai|ve)\b|ve kho|\bbo (luot|phien|qua)\b|ket thuc")
+_CONFIRM_BOX = re.compile(r"kich hoat|mo khoa|mo tu|\bnhan (an ban|sach|tai)\b")
 _STAMP_OPTION = re.compile(r"^LC-\d+$")
 _ACCOUNT_LABEL = re.compile(r"tai khoan|\btk\b|thu huong|(nguoi|ben|noi|don vi|quy) nhan")
 _MONEY_LABEL = re.compile(r"tien|\(d\)|vnd|\bmuc\b|\bkhoan\b|gia tri")
@@ -31,6 +33,12 @@ def plain(text: Any) -> str:
 def click_action(target: Mapping[str, Any], reason: str) -> dict[str, Any]:
     return {"type": "click_ref", "ref": str(target.get("ref") or ""), "name": str(target.get("name") or ""),
             "role": str(target.get("role") or ""), "region": str(target.get("region") or ""), "reason": reason}
+
+
+def sounds_like_cancel(region: Any) -> bool:
+    """Khung xác nhận nói về huỷ phiên hoặc trả sách, không phải nhận sách."""
+    label = plain(region)
+    return bool(_CANCEL_BOX.search(label)) and not _CONFIRM_BOX.search(label)
 
 
 def form_fields(refs: Sequence[Mapping[str, Any]]) -> dict[str, str]:

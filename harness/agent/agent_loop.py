@@ -4,9 +4,10 @@ from __future__ import annotations
 import re
 from typing import Any, Callable, Mapping
 
+from harness.agent.chamber import MIN_RULE_PAGES, chamber_step
 from harness.agent.page_roles import MIN_SHELF_IMAGES, click_action, form_fields, match_option, outcome_choice, plain
 from harness.agent.shelf_lock import (
-    full_request, last_action, lock_code_problem, note_last_action, shelf_buttons, shelf_pick, shelf_step,
+    book_on_view, dial_step, full_request, last_action, lock_code_problem, note_last_action, shelf_buttons, shelf_pick, shelf_step,
     wheels_visible,
 )
 from harness.runtime.types import Snapshot, StepContext
@@ -18,11 +19,15 @@ _RETRY_MODEL_STRONG = "gemini-3.8-flash"
 _FACT_KEYS = {"artifact_stamp": "selected_stamp", "receiver": "wallet_receiver", "amount": "deposit_amount"}
 _CHOICE_OF = {"PROCEED_TO_OTP": "proceed", "RETRY_SUBMIT_ONCE": "retry"}
 _CLOSE_PREFIX = "Cất lại:"
+_INSPECTOR = (
+    "Ảnh chụp màn hình đang mở cận cảnh MỘT cuốn sách, hình lớn bên trái. So riêng cuốn đó với yêu cầu theo từng tiêu chí: "
+    "màu bìa, hình ở giữa, dấu niêm phong, hư hại, dải băng và các điều cần tránh. "
+    'Chỉ trả JSON: {"seen": "<màu bìa, hình, tình trạng>", "match": true hoặc false}'
+)
 # Một phòng suôn sẻ cần khoảng 8 đến 15 lượt gọi. Quá mức này thì dừng để phòng sau còn ngân sách.
 MAX_CALLS_PER_ROOM = 40
-# Xoay mã rồi mở chốt là cùng một lệnh gọi hai lần. Lặp quá mức này là kẹt, để model tìm cách khác.
+# Lặp quá mức này mà trang không tiến triển là kẹt, để model tìm cách khác.
 MAX_SAME_STEP = 2
-MIN_RULE_PAGES = 2  # trạm điều khiển cần đối chiếu hai tài liệu: hồ sơ ấn bản và bảng quy chế
 # Các nghi ngờ dựa trên manh mối có thể sai khi trang trình bày khác dự kiến. Đủ số lần này thì tin model.
 MAX_DOUBTS = 3
 
@@ -148,7 +153,8 @@ def _obvious_step(
     key = [action.get(k) for k in ("type", "name", "code", "value", "query")] if action else None
     notes["same_step"] = int(notes.get("same_step") or 0) + 1 if key and key == notes.get("step_key") else 1
     notes["step_key"] = key
-    return action if notes["same_step"] <= MAX_SAME_STEP else None
+    turning = bool(action) and plain(action.get("name")).startswith("banh so")  # xoay một bánh cần bấm lặp
+    return action if turning or notes["same_step"] <= MAX_SAME_STEP else None
 
 
 def _verified_value(ctx: Mapping[str, Any], field: str) -> str:
@@ -330,6 +336,9 @@ def _launch(
         notes.setdefault("request", action.get("query"))
     if action.get("type") == "set_lock_wheels":
         notes["dialed_code"] = str(action.get("code") or "")
+        return dial_step(notes, snapshot, ctx) or action
+    if action.get("type") == "select_ref" and action.get("field") in ("package", "cabinet"):
+        notes["cabinet_cleared"] = action.get("field") == "package"
     if action.get("type") == "click_ref":
         target = _find_ref(snapshot, action) or {}
         cover = _cover_over(target, snapshot)
@@ -339,6 +348,33 @@ def _launch(
         if _is_confirm(target, snapshot):
             notes["confirming"] = _chosen_pair(ctx)
     return action
+
+
+def _expert(notes: dict[str, Any], llm_tools: Mapping[str, Callable[..., Any]]) -> Callable[..., Any]:
+    """Hỏi model mạnh đúng một việc, trả JSON đã đọc hoặc `None` nếu câu trả lời hỏng.
+
+    Dùng cho hai quyết định mà sai là mất cả phòng: cặp bao gói và ngăn tủ, và ấn bản vừa rút có đúng không.
+    """
+    def ask(system: str, text: str, image: bool = False) -> Any:
+        notes["calls"] = int(notes.get("calls") or 0) + 1
+        try:
+            return (llm_tools["call_chat"](system_prompt=system, user_text=text, model=_RETRY_MODEL_STRONG,
+                                           reasoning_effort="medium", send_image=image) or {}).get("parsed")
+        except Exception as exc:  # noqa: BLE001
+            if type(exc).__name__ not in ("LLMContentError", "StepCallCapError"):
+                raise
+            return None
+    return ask
+
+
+def _inspect_book(
+    notes: dict[str, Any], snapshot: Snapshot, ctx: Mapping[str, Any], llm_tools: Mapping[str, Callable[..., Any]],
+) -> None:
+    """Kiểm lại ấn bản đang mở cận cảnh bằng ảnh lớn, mỗi cuốn một lần. Không đọc được câu trả lời thì coi là đúng."""
+    place = book_on_view(notes, snapshot, ctx)
+    if place:
+        answer = _expert(notes, llm_tools)(_INSPECTOR, f"Yêu cầu: {notes['request']}", image=True)
+        notes.setdefault("checked", {})[place] = not (isinstance(answer, Mapping) and answer.get("match") is False)
 
 
 def run_agent_step(
@@ -370,9 +406,12 @@ def run_agent_step(
     confirming = notes.pop("confirming", None)
     if confirming and last_action(ctx).get("ok"):
         notes.setdefault("rejected_pairs", []).append(confirming)  # xác nhận đúng thì đã sang phòng khác
-    obvious = _obvious_step(notes, snapshot, route, ctx)
-    if obvious is not None:
-        return _launch(obvious, notes, snapshot, ctx)
+    _inspect_book(notes, snapshot, ctx, llm_tools)
+    planned = _obvious_step(notes, snapshot, route, ctx)
+    if planned is None and int(ctx.get("consecutive_failures") or 0) < 2:
+        planned = chamber_step(notes, snapshot, last_action(ctx).get("ok") is not False, _expert(notes, llm_tools))
+    if planned is not None:
+        return _launch(planned, notes, snapshot, ctx)
     if int(notes.get("calls") or 0) >= MAX_CALLS_PER_ROOM:
         return {"type": "done", "reason": "quá nhiều lượt gọi trong một phòng, dừng để dành ngân sách cho phòng sau"}
 

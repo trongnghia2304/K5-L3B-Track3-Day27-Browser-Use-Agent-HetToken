@@ -20,6 +20,7 @@ _SHELF_DIGIT = re.compile(r"ngan ke so:\s*(\d)")
 _DRAWER_PAGE = re.compile(r"ngan ke so:|keo ngan the ra")
 _POSITION = re.compile(r"vi tri (\d)$")
 _STAMP_AT = re.compile(r"vi tri (\d)\s*lc-(\d+)")
+_WHEEL = re.compile(r"^banh so ([123]): (tang|giam)$")
 _SHELF_RESULT = re.compile(r'"vision_shelf_result"\s*:\s*"SLOT_(\d)')
 
 
@@ -70,7 +71,7 @@ def _shelf_digit(notes: Mapping[str, Any]) -> str:
 
 
 def full_request(notes: Mapping[str, Any], query: str) -> str:
-    """Đoạn mô tả nguyên văn trong tờ dặn ứng với `query`, vì model hay rút gọn và làm rơi phần loại trừ."""
+    """Nguyên văn cả tờ dặn ứng với `query`. Model hay rút gọn, và điều kiện có thể nằm ngoài câu mô tả chính."""
     words = set(re.findall(r"\w+", plain(query)))
     best, best_score = "", -1.0
     for body in (notes.get("pages") or {}).values():
@@ -82,7 +83,7 @@ def full_request(notes: Mapping[str, Any], query: str) -> str:
                 continue
             score = len(words & set(tokens)) / max(1, len(words)) + len(tokens) / 1000
             if score > best_score:
-                best, best_score = line.strip(), score
+                best, best_score = " ".join(str(body).split()), score
     return best
 
 
@@ -114,6 +115,57 @@ def note_last_action(notes: dict[str, Any], snapshot: Snapshot, ctx: Mapping[str
         notes["lockbox"] = last.get("name")
 
 
+def dial_step(notes: Mapping[str, Any], snapshot: Snapshot, ctx: Mapping[str, Any]) -> dict[str, Any] | None:
+    """Một cú bấm để đưa ổ khoá tới `dialed_code`, đủ mã thì mở chốt.
+
+    Xoay theo chiều ngắn hơn: tối đa 15 cú bấm thay vì 27, nên còn đủ bước để sửa khi chọn nhầm ấn bản.
+    """
+    code = str(notes.get("dialed_code") or "")
+    if len(code) != 3 or not wheels_visible(snapshot):
+        return None
+    log = ((ctx.get("memory") or {}).get("progress_log") or {}).get("tried_actions_log") or []
+    turns = {"1": 0, "2": 0, "3": 0}
+    for entry in log:
+        wheel = _WHEEL.match(plain(entry.get("name")))
+        if wheel and entry.get("ok") and entry.get("screen_index") == log[-1].get("screen_index"):
+            turns[wheel.group(1)] += 1 if wheel.group(2) == "tang" else -1
+    buttons = {plain(r.get("name")): r for r in snapshot.get("refs") or [] if r.get("role") == "button"}
+    for index, digit in zip("123", code):
+        ahead = (int(digit) - turns[index]) % 10
+        if ahead:
+            button = buttons.get(f"banh so {index}: {'tang' if ahead <= 5 else 'giam'}")
+            return click_action(button, f"xoay bánh số {index} tới {digit}") if button else None
+    unlock = next((r for name, r in buttons.items() if name.startswith("mo chot") and r.get("region") != "Căn phòng"), None)
+    return click_action(unlock, f"ba bánh số đã ở {code}, mở chốt") if unlock else None
+
+
+def book_on_view(notes: Mapping[str, Any], snapshot: Snapshot, ctx: Mapping[str, Any]) -> str:
+    """Vị trí ấn bản đang mở cận cảnh mà chưa được kiểm bằng ảnh lớn, chuỗi rỗng nếu không có."""
+    found = _STAMP_AT.search(plain(snapshot.get("text")))
+    if not found or not shelf_pick(ctx) or not notes.get("request"):
+        return ""
+    return "" if found.group(1) in (notes.get("checked") or {}) else found.group(1)
+
+
+def _candidate(notes: dict[str, Any], pick: str, snapshot: Snapshot, route: Mapping[str, Any]) -> str | dict[str, Any]:
+    """Vị trí nên thử tiếp, hoặc hành động hỏi lại công cụ nhìn ảnh."""
+    digit, stamps, tried = _shelf_digit(notes), notes.get("stamps") or {}, notes.get("tried_codes") or []
+    checked = notes.get("checked") or {}
+    failed = [place for place, stamp in stamps.items() if digit and digit + stamp in tried]
+    bad = [*failed, *(place for place, good in checked.items() if not good and place not in failed)]
+    if pick not in bad:
+        return pick
+    if int(notes.get("shelf_asks") or 0) < MAX_SHELF_ASKS and route.get("use_visual_decision") and len(bad) < 5:
+        wrong = ", ".join(f"SLOT_{place}" for place in bad)
+        return {"type": "visual_triage_shelf", "reason": f"vị trí {bad} không đúng ấn bản được dặn, hỏi lại",
+                "query": f"{notes.get('request') or ''} Không chọn {wrong}: đã kiểm tra và không đúng."}
+    # Hết lượt hỏi: tự xem nốt từng cuốn, rồi thử cuốn được xác nhận bằng ảnh lớn trước các cuốn còn lại.
+    good = [place for place, ok in checked.items() if ok and place not in failed]
+    unseen = [place for place in sorted(shelf_buttons(snapshot)) if place not in checked]
+    rest = [place for place in stamps if place not in failed]
+    return next(iter(good or unseen or rest), "")
+
+
 def shelf_step(
     notes: dict[str, Any],
     snapshot: Snapshot,
@@ -122,29 +174,25 @@ def shelf_step(
 ) -> dict[str, Any] | None:
     """Bước kế tiếp tính được từ manh mối. `None` nghĩa là còn thiếu manh mối, để model đi tìm."""
     refs = snapshot.get("refs") or []
-    on_screen = wheels_visible(snapshot)
-    dialed = notes.get("dialed_code")
-    if dialed and on_screen:
-        return {"type": "set_lock_wheels", "code": str(dialed), "reason": "các bánh số đã đúng mã, mở chốt"}
+    dialing = dial_step(notes, snapshot, ctx)
+    if dialing is not None:
+        return dialing
     pick = shelf_pick(ctx)
+    on_screen = wheels_visible(snapshot)
     if not pick or not (on_screen or sum(1 for r in refs if r.get("role") == "img") >= MIN_SHELF_IMAGES):
         return None
-    stamps, tried = notes.get("stamps") or {}, notes.get("tried_codes") or []
-    if pick not in stamps:
-        button = shelf_buttons(snapshot).get(pick)
-        return click_action(button, f"xem mã tem ở vị trí {pick} theo kết quả nhìn ảnh") if button else None
+    place = _candidate(notes, pick, snapshot, route)
+    if isinstance(place, dict) or not place:
+        return place or None
+    stamps = notes.get("stamps") or {}
+    if place not in stamps:
+        button = shelf_buttons(snapshot).get(place)
+        return click_action(button, f"xem mã tem ở vị trí {place}") if button else None
     digit = _shelf_digit(notes)
     if not digit:
         return None
-    code = digit + stamps[pick]
-    if code in tried:
-        if int(notes.get("shelf_asks") or 0) >= MAX_SHELF_ASKS or not route.get("use_visual_decision"):
-            return None
-        wrong = ", ".join(f"SLOT_{place}" for place, stamp in stamps.items() if digit + stamp in tried)
-        return {"type": "visual_triage_shelf", "reason": f"mã {code} sai nên đã chọn nhầm ấn bản, hỏi lại",
-                "query": f"{notes.get('request') or ''} Không chọn {wrong}: đã kiểm tra và không đúng."}
     if on_screen:
-        notes["dialed_code"] = code
-        return {"type": "set_lock_wheels", "code": code, "reason": "số ngăn kệ ghép với hai số trên mã tem"}
+        notes["dialed_code"] = digit + stamps[place]
+        return dial_step(notes, snapshot, ctx)
     box = next((r for r in refs if r.get("region") == "Căn phòng" and r.get("name") == notes.get("lockbox")), None)
     return click_action(box, "mở lại hộp khoá để thử mã mới") if box else None
