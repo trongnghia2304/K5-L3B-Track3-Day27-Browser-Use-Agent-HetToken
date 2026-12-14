@@ -158,6 +158,27 @@ def update_memory(
     status_text = _norm(" ".join([*statuses, *alerts, text]))
     unlocked = bool(_UNLOCKED_RE.search(status_text)) and not _LOCKED_RE.search(status_text)
     carried = _CARRIED_RE.search(text)
+    # Cửa có thể chuyển phòng ngay sau cú click mở khóa, trước khi có snapshot
+    # chứa thông báo thành công. Chỉ nâng một ứng viên duy nhất nếu nhật ký
+    # khách quan xác nhận hành động mở chốt và phòng vừa hoàn tất.
+    progress = memory.get("progress_log") or {}
+    actions = progress.get("tried_actions_log") or []
+    hypotheses = memory.get("unverified_hypotheses") or []
+    if events["room_changed"] and progress.get("rooms_completed") and actions and isinstance(hypotheses, list):
+        last = actions[-1]
+        candidates = {
+            str(entry.get("value")) for entry in hypotheses
+            if isinstance(entry, Mapping) and _STAMP_RE.fullmatch(str(entry.get("value") or ""))
+        }
+        if (isinstance(last, Mapping) and last.get("ok")
+                and "mở chốt khóa đồng" in _norm(last.get("name") or "")
+                and len(candidates) == 1):
+            chosen = next(iter(candidates))
+            _put_verified(memory, "selected_stamp", chosen, durability="durable",
+                          channel="action_result", step=int(last.get("step") or 0))
+            memory["selected_stamp"] = chosen
+            hypotheses[:] = [entry for entry in hypotheses
+                             if not (isinstance(entry, Mapping) and entry.get("value") == chosen)]
     if stamps:
         if unlocked:
             chosen = carried.group(1) if carried else (stamps[0] if len(stamps) == 1 else None)
