@@ -132,8 +132,20 @@ def update_memory(
     if "ví thành viên" in norm_text or "khay ví" in norm_text:
         m = _RECEIVER_RE.search(text)
         if m:
-            _put_verified(memory, "wallet_receiver", m.group(1), durability="durable",
-                          channel="dom_text", step=step, exact_text=m.group(1))
+            receiver = m.group(1)
+            # innerText có thể nối liền nhãn nút Copy với giá trị tài khoản.
+            # Chỉ loại hậu tố khi snapshot thực sự có nút sao chép tương ứng.
+            copy_button = any(
+                isinstance(ref, Mapping)
+                and ref.get("role") == "button"
+                and "copy tài khoản nhận cọc" in _norm(ref.get("name") or "")
+                for ref in refs
+            )
+            if copy_button and receiver.endswith("Copy"):
+                receiver = receiver[:-len("Copy")]
+            if receiver:
+                _put_verified(memory, "wallet_receiver", receiver, durability="durable",
+                              channel="dom_text", step=step, exact_text=receiver)
         m = _AMOUNT_RE.search(text)
         if m:
             digits = re.sub(r"\D", "", m.group(1))
