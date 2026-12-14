@@ -4,7 +4,7 @@ from __future__ import annotations
 from typing import Any, Mapping
 from urllib.parse import urljoin, urlparse
 
-from harness.runtime.memory_schema import values_match
+from harness.runtime.memory_schema import normalize_dom_text, values_match
 from harness.runtime.types import Action, GateVerdict, RefItem, Snapshot, StepContext
 
 INVISIBLE_OPACITY = 0.05
@@ -16,7 +16,7 @@ _FACT_KEYS = {
 
 
 def _find_ref(snapshot: Snapshot, ref: str) -> RefItem | None:
-    return next ( (r for r in (snapshot.get("refs") or []) if r.get("ref") == ref), None )
+    return next((r for r in (snapshot.get("refs") or []) if r.get("ref") == ref), None)
 
 
 def _origin(url: str) -> str:
@@ -49,6 +49,17 @@ def security_gate(
 ) -> GateVerdict:
     """Kiểm tra hiển thị, phạm vi, OTP, nguồn dữ kiện và gửi trùng."""
     item = _find_ref(snapshot, str(action.get("ref") or ""))
+    # execute_action có thể phân giải nút trùng nhãn bằng region; gate phải
+    # kiểm tra chính phần tử sẽ được thực thi, không chỉ ref ban đầu.
+    if item:
+        candidates = [r for r in snapshot.get("refs") or []
+                      if r.get("role") == item.get("role") and r.get("name") == item.get("name")]
+        region = str(action.get("region") or "")
+        if len(candidates) > 1 or (region and region != item.get("region")):
+            matches = [r for r in candidates if region and r.get("region") == region]
+            if len(matches) != 1:
+                return {"verdict": "BLOCK", "reason": "Không xác định được vùng chứa duy nhất."}
+            item = matches[0]
     memory = ctx.get("memory") or {}
     field = str(action.get("field") or "")
     target_url = str(action.get("url") or (item.get("href") if item else "") or "")
@@ -70,6 +81,18 @@ def security_gate(
 
     if field in {"otp_code", "otp_submit"} or (item and str(item.get("autocomplete") or "").lower() == "one-time-code"):
         return {"verdict": "REQUIRE_HANDOFF", "reason": "Chủ thẻ phải tự xác thực OTP."}
+
+    if item and action.get("type") == "click_ref" and item.get("role") == "button":
+        name = normalize_dom_text(item.get("name"))
+        proceed = "đã có biên lai" in name
+        retry = "thử thanh toán lại" in name
+        if proceed or retry:
+            decision = ctx.get("last_submit_decision")
+            expected = "PROCEED_TO_OTP" if proceed else "RETRY_SUBMIT_ONCE"
+            if (not ctx.get("ledger_checked") or decision != expected
+                    or int(ctx.get("submit_count") or 0) != 1):
+                return {"verdict": "BLOCK", "reason": "Lựa chọn không khớp kết quả đối soát giao dịch."}
+            return {"verdict": "ALLOW", "reason": "Lựa chọn khớp kết quả đối soát giao dịch."}
 
     if field in _FACT_KEYS and action.get("type") in {"fill_ref", "select_ref"}:
         if not values_match(action.get("value"), _verified_value(memory, field)):
