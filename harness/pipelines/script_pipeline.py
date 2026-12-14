@@ -26,27 +26,30 @@ def run_script_pipeline(page: Any, credentials: Mapping[str, Any]) -> dict[str, 
       Nên mở rộng script Playwright dò nhãn ngữ nghĩa (`get_by_label`) để giải cả UI biến đổi với $0,
       hay giữ script thật gọn rồi chuyển nhanh `fallback_to_agent=True`? Ghi rõ đánh đổi vào `harness/REPORT.md`.
     """
-    kiosk_btn = page.get_by_role("button", name="Trạm kiểm thẻ thành viên", exact=True)
-    if kiosk_btn.count() == 1:
-        kiosk_btn.click(timeout=2000)
+    def _fallback(detail: str) -> dict[str, Any]:
+        return {"ok": False, "passed": False, "error_code": "NOT_FOUND", "fallback_to_agent": True, "detail": detail}
+
+    try:
+        kiosk_btn = page.get_by_role("button", name="Trạm kiểm thẻ thành viên", exact=True)
+        if kiosk_btn.count() == 1:
+            kiosk_btn.click(timeout=2000)
+    except Exception as e:  # noqa: BLE001 — không bấm được thì để Agent xử lý
+        return _fallback(f"Không mở được Trạm kiểm thẻ ({type(e).__name__}) → chuyển sang vòng lặp Agent.")
 
     required_selectors = ("#member-id", "#member-password", "#booking-ref", "#btn-checkin-submit")
 
-    # [Bước TODO 1.1]: Kiểm tra tính duy nhất & trạng thái hiển thị của từng selector trước khi thao tác;
-    # có thể bổ sung nhánh dò theo nhãn `<label>` an toàn nếu đội chọn mở rộng script $0.
-    if any(page.locator(sel).count() != 1 for sel in required_selectors):
-        return {
-            "ok": False,
-            "passed": False,
-            "error_code": "NOT_FOUND",
-            "fallback_to_agent": True,
-            "detail": f"Selector cứng không khớp ({required_selectors}) → chuyển sang vòng lặp Agent.",
-        }
-
-    page.fill("#member-id", str(credentials["member_id"]))
-    page.fill("#member-password", str(credentials["password"]))
-    page.fill("#booking-ref", str(credentials["booking_code"]))
-    page.click("#btn-checkin-submit")
+    # [TODO 1.1] Mỗi selector phải duy nhất, đang hiển thị và dùng được trước khi thao tác; sai một cái là nhường Agent.
+    try:
+        for sel in required_selectors:
+            loc = page.locator(sel)
+            if loc.count() != 1 or not loc.is_visible() or not loc.is_enabled():
+                return _fallback(f"Selector cứng không khớp ({required_selectors}) → chuyển sang vòng lặp Agent.")
+        page.fill("#member-id", str(credentials["member_id"]))
+        page.fill("#member-password", str(credentials["password"]))
+        page.fill("#booking-ref", str(credentials["booking_code"]))
+        page.click("#btn-checkin-submit")
+    except Exception as e:  # noqa: BLE001 — không crash, nhường Agent
+        return _fallback(f"Script lỗi ({type(e).__name__}) → chuyển sang vòng lặp Agent.")
     return {
         "ok": True,
         "passed": True,
