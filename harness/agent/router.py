@@ -14,6 +14,7 @@ STRONG_MODEL = "gemini-3.8-flash"
 STUCK_WINDOW = 8
 STUCK_REPEATS = 3
 MAX_OUTPUT_TOKENS = 2000
+MIN_CONTEXT_LABELS = 2
 # Model mạnh đắt gấp nhiều lần. Giữ lại đủ tiền cho các phòng sau, trần một lượt chạy là 0,35 USD.
 MIN_BUDGET_FOR_STRONG = 0.12
 MAX_STRONG_CALLS_PER_ROOM = 6
@@ -46,9 +47,10 @@ def _detect_context(snapshot: Snapshot) -> str | None:
         for context_id, pattern in _CONTEXT_PATTERNS.items():
             if pattern.search(label):
                 scores[context_id] += 1
-    best = max(scores.values())
-    winners = [c for c, n in scores.items() if n == best]
-    return winners[0] if best > 0 and len(winners) == 1 else None
+    # Phòng đã đổi tên có thể chỉ trùng một từ khoá của phòng khác ("tủ trưng bày" ở buồng khí áp). Nạp nhầm khối
+    # hướng dẫn tệ hơn nạp cả tài liệu, nên cần ít nhất hai nhãn cùng chỉ về một khu vực.
+    found = [c for c, n in scores.items() if n > 0]
+    return found[0] if len(found) == 1 and scores[found[0]] >= MIN_CONTEXT_LABELS else None
 
 
 def _is_stuck(ctx: StepContext) -> bool:
@@ -105,6 +107,8 @@ def select_model(snapshot: Snapshot, ctx: StepContext) -> ModelRoute:
 
     if can_afford_strong and (failures >= 2 or ctx.get("weak_requested_upgrade") or _is_stuck(ctx)):
         model, effort, reason = STRONG_MODEL, "medium", "lỗi lặp lại, nâng lên model mạnh"
+    elif can_afford_strong and notes.get("rejected_pairs") and has_choice_form:
+        model, effort, reason = STRONG_MODEL, "medium", "trạm điều khiển từ chối, cần xét lại quy chế"
     elif has_alert or has_otp_input or has_choice_form:
         model, effort, reason = BALANCED_MODEL, "low", "biểu mẫu nhiều điều kiện hoặc có cảnh báo"
     elif context_id in ("muc_luc", None):

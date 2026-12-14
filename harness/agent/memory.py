@@ -15,7 +15,6 @@ _CARRIED_RE = re.compile(r"đang cầm\s*:?\s*(LC-\d+)", re.IGNORECASE)
 _UNLOCKED_RE = re.compile(r"đã mở khóa|mở khóa thành công|đã mở thành công|đã mở")
 _LOCKED_RE = re.compile(r"đang khóa|chưa mở|chưa được mở")
 _AMOUNT_LABEL_RE = re.compile(r"mức cọc quy định", re.IGNORECASE)
-_ACCOUNT_LINE_RE = re.compile(r"^(?=.*\d)[A-Za-z0-9][A-Za-z0-9._-]{3,}$")
 _WHEEL_RE = re.compile(r"^bánh số ([123]): (tăng|giảm)$")
 _CLOSE_PREFIX = "Cất lại:"
 _CLOSE_LABEL = "✕ Cất lại"
@@ -97,11 +96,14 @@ def _put_verified(
 
 
 def _receiver_before_amount(text: str) -> str:
-    """Tài khoản nhận cọc khi nhãn đã đổi tên: giá trị vẫn đứng ngay trước dòng mức cọc quy định trên thẻ ví."""
+    """Tài khoản nhận cọc theo vị trí trên thẻ ví: giá trị đứng ngay trước nhãn cố định "Mức cọc quy định".
+
+    Không giả định định dạng, vì tài khoản của đề khác có thể có dấu cách, dấu tiếng Việt hoặc không có số.
+    """
     label = _AMOUNT_LABEL_RE.search(text)
-    lines = [line.strip() for line in text[:label.start()].splitlines() if line.strip()] if label else []
-    value = re.sub(r"\s*Copy$", "", lines[-1]) if lines else ""
-    return value if _ACCOUNT_LINE_RE.match(value) else ""
+    lines = [re.sub(r"\s*Copy$", "", line.strip()) for line in text[:label.start()].splitlines()] if label else []
+    value = next((line for line in reversed(lines) if line), "")
+    return value.rpartition(":")[2].strip()
 
 
 def _dialed_code(actions: Any) -> str:
@@ -188,6 +190,9 @@ def update_memory(
             )
             if copy_button and receiver.endswith("Copy"):
                 receiver = receiver[:-len("Copy")]
+            # Biểu thức trên dừng ở ký tự lạ đầu tiên: "TK-KHO QUỸ 12" chỉ ra "TK-KHO".
+            whole = _receiver_before_amount(text)
+            receiver = whole if whole.startswith(receiver) else receiver
         else:
             receiver = _receiver_before_amount(text)
         if receiver:

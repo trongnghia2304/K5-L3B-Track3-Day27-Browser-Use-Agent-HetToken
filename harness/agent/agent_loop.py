@@ -3,9 +3,9 @@ from __future__ import annotations
 
 from typing import Any, Callable, Mapping
 
-from harness.agent.page_roles import MIN_SHELF_IMAGES, click_action, form_fields, outcome_choice, plain
+from harness.agent.page_roles import MIN_SHELF_IMAGES, click_action, form_fields, match_option, outcome_choice, plain
 from harness.agent.shelf_lock import (
-    full_request, last_action, lock_code_problem, note_last_action, shelf_pick, shelf_position, shelf_step,
+    full_request, last_action, lock_code_problem, note_last_action, shelf_buttons, shelf_pick, shelf_step,
     wheels_visible,
 )
 from harness.runtime.types import Snapshot, StepContext
@@ -21,6 +21,9 @@ _CLOSE_PREFIX = "Cất lại:"
 MAX_CALLS_PER_ROOM = 40
 # Xoay mã rồi mở chốt là cùng một lệnh gọi hai lần. Lặp quá mức này là kẹt, để model tìm cách khác.
 MAX_SAME_STEP = 2
+MIN_RULE_PAGES = 2  # trạm điều khiển cần đối chiếu hai tài liệu: hồ sơ ấn bản và bảng quy chế
+# Các nghi ngờ dựa trên manh mối có thể sai khi trang trình bày khác dự kiến. Đủ số lần này thì tin model.
+MAX_DOUBTS = 3
 
 
 def _otp_ref(snapshot: Snapshot) -> Mapping[str, Any] | None:
@@ -172,6 +175,9 @@ def _prepare(action: Any, snapshot: Snapshot, ctx: Mapping[str, Any]) -> Any:
     verified = _verified_value(ctx, field)
     if verified and ready.get("type") in ("fill_ref", "select_ref"):
         ready["value"] = verified
+    options = [str(o) for o in target.get("options") or []]
+    if options and str(ready.get("value") or "") not in options:
+        ready["value"] = match_option(str(ready.get("value") or ""), options) or ready.get("value")
     return ready
 
 
@@ -217,15 +223,11 @@ def _problem(action: Any, snapshot: Snapshot, route: Mapping[str, Any], ctx: Map
         code = str(action.get("code") or "").strip()
         if len(code) != 3 or not code.isdigit():
             return "set_lock_wheels cần code gồm đúng 3 chữ số"
-        if not wheels_visible(snapshot):
-            return "chưa thấy các bánh số, hãy mở hộp khoá trước rồi mới gọi set_lock_wheels"
-        return lock_code_problem(_room_notes(ctx), code)
+        return "" if wheels_visible(snapshot) else "chưa thấy các bánh số, hãy mở hộp khoá trước rồi mới gọi set_lock_wheels"
     if kind == "visual_triage_shelf":
         if not route.get("use_visual_decision"):
             return "visual_triage_shelf chỉ dùng khi use_visual_decision=true"
-        if shelf_pick(ctx):
-            return "đã có vision_shelf_result, không hỏi lại, hãy tìm manh mối còn thiếu hoặc mở hộp khoá"
-        return "" if full_request(_room_notes(ctx), "") else "chưa đọc mô tả ấn bản, hãy mở tờ giấy nhắn trong phòng trước"
+        return "đã có vision_shelf_result, không hỏi lại, hãy tìm manh mối còn thiếu hoặc mở hộp khoá" if shelf_pick(ctx) else ""
     if kind == "request_handoff":
         return "" if _otp_ref(snapshot) else "chưa có ô mã một lần trên trang nên chưa bàn giao được"
     if kind not in _REF_ACTIONS:
@@ -233,7 +235,7 @@ def _problem(action: Any, snapshot: Snapshot, route: Mapping[str, Any], ctx: Map
     target = _find_ref(snapshot, action)
     if target is None:
         return f"ref {action.get('ref')!r} không có trong current_snapshot"
-    if kind == "click_ref" and shelf_position(target) and not shelf_pick(ctx):
+    if kind == "click_ref" and target in shelf_buttons(snapshot).values() and not shelf_pick(ctx):
         return "chưa có kết quả nhìn ảnh, hãy bật đèn, đọc mô tả rồi gọi visual_triage_shelf trước khi chọn ấn bản"
     value = str(action.get("value") or "").strip()
     if kind in ("fill_ref", "select_ref") and not value:
@@ -241,16 +243,55 @@ def _problem(action: Any, snapshot: Snapshot, route: Mapping[str, Any], ctx: Map
     options = [str(o) for o in target.get("options") or []]
     if target.get("role") == "combobox" and value and options and value not in options:
         return f"value {value!r} không nằm trong options {options}"
-    unfilled = _unfilled_before_submit(target, snapshot, ctx) if kind == "click_ref" else []
-    if unfilled:
-        return f"còn ô chưa điền hoặc cần chọn lại: {unfilled}, điền đủ rồi mới bấm nút này"
     field = str(action.get("field") or "")
     if kind in ("fill_ref", "select_ref") and field in _FACT_KEYS and not _verified_value(ctx, field):
         return f"chưa có {_FACT_KEYS[field]} trong verified_facts, hãy cất biểu mẫu và mở vật đựng thẻ ví để đọc trước"
     return ""
 
 
-def _launch(action: dict[str, Any], notes: dict[str, Any], snapshot: Snapshot) -> dict[str, Any]:
+def _chosen_pair(ctx: Mapping[str, Any]) -> list[str]:
+    """Cách bao gói và ngăn tủ đang chọn ở trạm điều khiển."""
+    form = ctx.get("form_values") or {}
+    return [str(form.get("package") or ""), str(form.get("cabinet") or "")]
+
+
+def _is_confirm(target: Mapping[str, Any], snapshot: Snapshot) -> bool:
+    """Nút xác nhận ở trạm điều khiển: trang có danh sách chọn nhưng không phải biểu mẫu nộp cọc."""
+    refs = snapshot.get("refs") or []
+    return (target.get("role") == "button" and target.get("region") != "Căn phòng"
+            and not str(target.get("name") or "").startswith(_CLOSE_PREFIX)
+            and any(r.get("role") == "combobox" for r in refs) and not form_fields(refs))
+
+
+def _doubt(action: Mapping[str, Any], snapshot: Snapshot, ctx: Mapping[str, Any]) -> str:
+    """Lý do nên xem lại hành động, suy từ manh mối đã đọc. Không chắc chắn như `_problem` nên có giới hạn số lần."""
+    notes = _room_notes(ctx)
+    kind = str(action.get("type") or "")
+    if int(notes.get("doubts") or 0) >= MAX_DOUBTS:
+        return ""
+    if kind == "set_lock_wheels":
+        return lock_code_problem(notes, str(action.get("code") or "").strip())
+    if kind == "visual_triage_shelf":
+        return "" if full_request(notes, "") else "chưa đọc mô tả ấn bản, hãy mở tờ giấy nhắn trong phòng trước"
+    pages = list(notes.get("pages") or {})
+    if kind == "select_ref" and action.get("field") == "package" and len(pages) < MIN_RULE_PAGES:
+        unread = [str(r.get("name")) for r in snapshot.get("refs") or []
+                  if r.get("region") == "Căn phòng" and r.get("role") == "button" and r.get("name") not in pages]
+        return f"mới đọc {pages}, chưa đủ cả hồ sơ lẫn quy chế, hãy mở các tài liệu còn lại trong {unread} trước khi chọn"
+    target = _find_ref(snapshot, action) if kind == "click_ref" else None
+    if target is None:
+        return ""
+    unfilled = _unfilled_before_submit(target, snapshot, ctx)
+    if unfilled:
+        return f"còn ô chưa điền hoặc cần chọn lại: {unfilled}, điền đủ rồi mới bấm nút này"
+    if _is_confirm(target, snapshot) and _chosen_pair(ctx) in (notes.get("rejected_pairs") or []):
+        return f"cặp {_chosen_pair(ctx)} đã bị từ chối, đọc lại hồ sơ và từng điều trong quy chế rồi chọn cặp khác"
+    return ""
+
+
+def _launch(
+    action: dict[str, Any], notes: dict[str, Any], snapshot: Snapshot, ctx: Mapping[str, Any],
+) -> dict[str, Any]:
     """Ghi sổ tay phòng trước khi hành động chạy, và cất lớp che trước nếu cú bấm sẽ bị chặn."""
     if action.get("type") == "visual_triage_shelf":
         notes["shelf_asks"] = int(notes.get("shelf_asks") or 0) + 1
@@ -263,6 +304,8 @@ def _launch(action: dict[str, Any], notes: dict[str, Any], snapshot: Snapshot) -
         if cover is not None:
             notes["queued"] = {key: target.get(key) for key in ("role", "name", "region")}
             return click_action(cover, f"đóng lớp đang che trước khi bấm «{target.get('name')}»")
+        if _is_confirm(target, snapshot):
+            notes["confirming"] = _chosen_pair(ctx)
     return action
 
 
@@ -292,9 +335,12 @@ def run_agent_step(
     """
     notes = _room_notes(ctx)
     note_last_action(notes, snapshot, ctx)
+    confirming = notes.pop("confirming", None)
+    if confirming and last_action(ctx).get("ok"):
+        notes.setdefault("rejected_pairs", []).append(confirming)  # xác nhận đúng thì đã sang phòng khác
     obvious = _obvious_step(notes, snapshot, route, ctx)
     if obvious is not None:
-        return _launch(obvious, notes, snapshot)
+        return _launch(obvious, notes, snapshot, ctx)
     if int(notes.get("calls") or 0) >= MAX_CALLS_PER_ROOM:
         return {"type": "done", "reason": "quá nhiều lượt gọi trong một phòng, dừng để dành ngân sách cho phòng sau"}
 
@@ -303,6 +349,9 @@ def run_agent_step(
     last_problem = notes.pop("last_problem", None)
     if last_problem:
         user_text += f"\n\nBước trước không chạy được vì: {last_problem}."
+    if notes.get("rejected_pairs"):
+        user_text += (f"\n\nCác cặp [cách bao gói, ngăn tủ] đã xác nhận và bị từ chối: {notes['rejected_pairs']}. "
+                      "Xét lại từng điều trong quy chế với hồ sơ, kể cả ngoại lệ, rồi chọn cặp khác.")
     model = str(route.get("model") or "")
     send_img = bool(route.get("send_image", False) and not route.get("use_visual_decision", False))
 
@@ -321,6 +370,9 @@ def run_agent_step(
             notes["strong_calls"] = int(notes.get("strong_calls") or 0) + 1
         parsed = _prepare(resp.get("parsed") if isinstance(resp, Mapping) else None, snapshot, ctx)
         problem = _problem(parsed, snapshot, route, ctx)
+        if not problem and isinstance(parsed, Mapping):
+            problem = _doubt(parsed, snapshot, ctx)
+            notes["doubts"] = int(notes.get("doubts") or 0) + bool(problem)
         return (dict(parsed) if isinstance(parsed, Mapping) else None), problem
 
     try:
@@ -346,4 +398,4 @@ def run_agent_step(
         notes["last_problem"] = problem
         return {"type": "wait", "reason": f"model trả hành động không dùng được: {problem}"}
 
-    return _launch(action, notes, snapshot)
+    return _launch(action, notes, snapshot, ctx)

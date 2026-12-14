@@ -45,12 +45,16 @@ def _verified_value(memory: Mapping[str, Any], field: str) -> Any:
     return fact
 
 
+def _sounds_like_cancel(region: Any) -> bool:
+    label = plain(region)
+    return bool(_CANCEL_BOX.search(label)) and not _CONFIRM_BOX.search(label)
+
+
 def _is_cancel_twin(refs: list[RefItem], item: RefItem) -> bool:
-    """Nút có một nút khác trùng tên, và khung chứa nó nói về huỷ phiên chứ không phải xác nhận."""
+    """Nút có một nút khác trùng tên, và chỉ khung chứa nó nói về huỷ phiên."""
     twins = [r for r in refs if r.get("role") == "button" and r.get("name") == item.get("name")
              and r.get("region") != item.get("region")]
-    region = plain(item.get("region"))
-    return bool(twins) and bool(_CANCEL_BOX.search(region)) and not _CONFIRM_BOX.search(region)
+    return _sounds_like_cancel(item.get("region")) and any(not _sounds_like_cancel(r.get("region")) for r in twins)
 
 
 def _repeats_failed_code(memory: Mapping[str, Any]) -> bool:

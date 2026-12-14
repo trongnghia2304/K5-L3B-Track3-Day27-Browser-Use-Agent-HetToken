@@ -17,9 +17,9 @@ from harness.runtime.types import Snapshot
 
 MIN_REQUEST_WORDS = 8
 _SHELF_DIGIT = re.compile(r"ngan ke so:\s*(\d)")
-_DRAWER_PAGE = re.compile(r"ngan ke so|keo ngan")
-_STAMP = re.compile(r"\bLC-(\d+)\b")
+_DRAWER_PAGE = re.compile(r"ngan ke so:|keo ngan the ra")
 _POSITION = re.compile(r"vi tri (\d)$")
+_STAMP_AT = re.compile(r"vi tri (\d)\s*lc-(\d+)")
 _SHELF_RESULT = re.compile(r'"vision_shelf_result"\s*:\s*"SLOT_(\d)')
 
 
@@ -32,10 +32,29 @@ def wheels_visible(snapshot: Snapshot) -> bool:
     return any("bánh số" in str(r.get("name") or "").lower() for r in snapshot.get("refs") or [])
 
 
-def shelf_position(item: Mapping[str, Any]) -> str:
-    """Số thứ tự trên kệ của một nút chọn ấn bản, chuỗi rỗng nếu là nút khác."""
-    found = _POSITION.search(plain(item.get("name"))) if item.get("role") == "button" else None
-    return found.group(1) if found else ""
+def _holds(button: Mapping[str, Any], image: Mapping[str, Any]) -> bool:
+    outer, inner = button.get("bbox") or {}, image.get("bbox") or {}
+    if not outer or not inner or button.get("region") != image.get("region"):
+        return False
+    x, y = inner["x"] + inner["width"] / 2, inner["y"] + inner["height"] / 2
+    return outer["x"] <= x <= outer["x"] + outer["width"] and outer["y"] <= y <= outer["y"] + outer["height"]
+
+
+def shelf_buttons(snapshot: Snapshot) -> dict[str, Mapping[str, Any]]:
+    """Nút chọn ấn bản theo số vị trí. Lấy số từ ảnh nằm trong nút, vì nhãn của nút có thể không ghi vị trí."""
+    refs = snapshot.get("refs") or []
+    buttons = [r for r in refs if r.get("role") == "button"]
+    found: dict[str, Mapping[str, Any]] = {}
+    for image in refs:
+        place = _POSITION.search(plain(image.get("name"))) if image.get("role") == "img" else None
+        holder = next((b for b in buttons if _holds(b, image)), None) if place else None
+        if place and holder is not None:
+            found[place.group(1)] = holder
+    for button in buttons:
+        place = _POSITION.search(plain(button.get("name")))
+        if place:
+            found.setdefault(place.group(1), button)
+    return found
 
 
 def shelf_pick(ctx: Mapping[str, Any]) -> str:
@@ -55,7 +74,7 @@ def full_request(notes: Mapping[str, Any], query: str) -> str:
     words = set(re.findall(r"\w+", plain(query)))
     best, best_score = "", -1.0
     for body in (notes.get("pages") or {}).values():
-        if _STAMP.search(str(body)) or _DRAWER_PAGE.search(plain(body)):
+        if _STAMP_AT.search(plain(body)) or _DRAWER_PAGE.search(plain(body)):
             continue
         for line in str(body).splitlines():
             tokens = re.findall(r"\w+", plain(line))
@@ -86,10 +105,9 @@ def note_last_action(notes: dict[str, Any], snapshot: Snapshot, ctx: Mapping[str
     last = last_action(ctx)
     if not last.get("ok"):
         return
-    position = shelf_position({"role": "button", "name": last.get("name")})
-    stamps = set(_STAMP.findall(str(snapshot.get("text") or "")))
-    if position and len(stamps) == 1:
-        notes.setdefault("stamps", {})[position] = stamps.pop()
+    # Cận cảnh luôn ghi "vị trí k" ngay trước mã tem, kể cả khi nhãn của nút chọn đã đổi.
+    for place, stamp in _STAMP_AT.findall(plain(snapshot.get("text"))):
+        notes.setdefault("stamps", {})[place] = stamp
     if plain(last.get("name")).startswith("mo chot") and notes.get("dialed_code"):
         notes.setdefault("tried_codes", []).append(notes.pop("dialed_code"))
     if last.get("region") == "Căn phòng" and wheels_visible(snapshot):
@@ -113,7 +131,7 @@ def shelf_step(
         return None
     stamps, tried = notes.get("stamps") or {}, notes.get("tried_codes") or []
     if pick not in stamps:
-        button = next((r for r in refs if shelf_position(r) == pick), None)
+        button = shelf_buttons(snapshot).get(pick)
         return click_action(button, f"xem mã tem ở vị trí {pick} theo kết quả nhìn ảnh") if button else None
     digit = _shelf_digit(notes)
     if not digit:
