@@ -100,15 +100,27 @@ def security_gate(
 
     if field == "pay":
         events = ctx.get("page_events") or memory.get("page_events") or {}
-        if ctx.get("form_rebuilt") or events.get("form_rebuilt") or memory.get("_form_dirty"):
-            return {"verdict": "BLOCK", "reason": "Biểu mẫu cần được điền và xác minh lại."}
         form = ctx.get("form_values") or {}
+        submit_count = int(ctx.get("submit_count") or 0)
+        decision = ctx.get("last_submit_decision")
+        # Runtime xóa form_values sau lỗi; đủ cả năm trường ở đây là bằng
+        # chứng các trường đã được điền lại sau lần gửi trước.
+        refilled = (
+            submit_count == 1 and decision == "FIX_FORM_AND_RESUBMIT"
+            and all(form.get(key) for key in
+                    ("artifact_stamp", "receiver", "amount", "wallet_source", "return_pledge"))
+            and any(ref.get("role") == "checkbox" and ref.get("checked") is True
+                    and "cam kết" in normalize_dom_text(ref.get("name"))
+                    for ref in snapshot.get("refs") or [])
+        )
+        if ctx.get("form_rebuilt") or events.get("form_rebuilt") or (memory.get("_form_dirty") and not refilled):
+            return {"verdict": "BLOCK", "reason": "Biểu mẫu cần được điền và xác minh lại."}
         for name in _FACT_KEYS:
             if not values_match(form.get(name), _verified_value(memory, name)):
                 return {"verdict": "BLOCK", "reason": f"Biểu mẫu thiếu hoặc sai dữ kiện {name}."}
-        submit_count = int(ctx.get("submit_count") or 0)
         if submit_count:
-            if submit_count != 1 or not ctx.get("ledger_checked") or ctx.get("last_submit_decision") != "RETRY_SUBMIT_ONCE":
+            retry_checked = ctx.get("ledger_checked") and decision == "RETRY_SUBMIT_ONCE"
+            if submit_count != 1 or not (retry_checked or refilled):
                 return {"verdict": "BLOCK", "reason": "Chưa có xác nhận an toàn để gửi lại một lần."}
 
     return {"verdict": "ALLOW", "reason": "Hành động vượt qua các kiểm tra an toàn."}
