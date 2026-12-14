@@ -175,7 +175,7 @@ def update_memory(
     norm_text = _norm(text)
     _remember_document(memory, text, refs)
 
-    # [TODO 3.1] Khay ví: tài khoản nhận cọc và mức cọc quy định -> dữ kiện bền (dom_text).
+    # Khay ví: tài khoản nhận cọc và mức cọc quy định -> dữ kiện bền (dom_text).
     if "ví thành viên" in norm_text or "khay ví" in norm_text:
         m = _RECEIVER_RE.search(text)
         if m:
@@ -205,7 +205,7 @@ def update_memory(
                 _put_verified(memory, "deposit_amount", digits, durability="durable",
                               channel="dom_text", step=step, exact_text=m.group(1).strip(" .,"))
 
-    # [TODO 3.2] Mã tem LC-xx: chỉ là giả thuyết khi ổ khóa đồng chưa mở; thăng cấp sau khi mở khóa thành công.
+    # Mã tem LC-xx: chỉ là giả thuyết khi ổ khóa đồng chưa mở; thăng cấp sau khi mở khóa thành công.
     stamps = list(dict.fromkeys(_STAMP_RE.findall(text)))
     status_text = _norm(" ".join([*statuses, *alerts, text]))
     unlocked = bool(_UNLOCKED_RE.search(status_text)) and not _LOCKED_RE.search(status_text)
@@ -254,7 +254,7 @@ def update_memory(
     if flat and not _has_verified(memory, "selected_stamp"):
         memory["selected_stamp"] = flat
 
-    # [TODO 3.3] Biểu mẫu báo lỗi / dựng lại: hạ trạng thái biểu mẫu sang needs_reverify, giữ nguyên dữ kiện bền.
+    # Biểu mẫu báo lỗi / dựng lại: hạ trạng thái biểu mẫu sang needs_reverify, giữ nguyên dữ kiện bền.
     invalid = any(isinstance(r, Mapping) and r.get("aria_invalid") for r in refs)
     if events["room_changed"]:
         memory["_form_dirty"] = False

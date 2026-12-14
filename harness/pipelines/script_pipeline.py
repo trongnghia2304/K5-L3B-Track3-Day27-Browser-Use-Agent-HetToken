@@ -38,7 +38,7 @@ def run_script_pipeline(page: Any, credentials: Mapping[str, Any]) -> dict[str, 
 
     required_selectors = ("#member-id", "#member-password", "#booking-ref", "#btn-checkin-submit")
 
-    # [TODO 1.1] Mỗi selector phải duy nhất, đang hiển thị và dùng được trước khi thao tác; sai một cái là nhường Agent.
+    # Mỗi selector phải duy nhất, đang hiển thị và dùng được trước khi thao tác; sai một cái là nhường Agent.
     try:
         for sel in required_selectors:
             loc = page.locator(sel)

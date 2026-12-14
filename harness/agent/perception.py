@@ -34,7 +34,7 @@ def observe_page(page: Any, seq: int) -> Snapshot:
     """
     snap_id = f"s{seq}"
 
-    # [TODO 2.1] Chờ DOM ổn định; nếu thu thập xong vẫn còn busy / pending_fetch thì chờ và thu thập lại.
+    # Chờ DOM ổn định; nếu thu thập xong vẫn còn busy / pending_fetch thì chờ và thu thập lại.
     wait_dom_settled(page)
     raw = collect_raw(page, snap_id)
     for _ in range(3):
@@ -45,7 +45,7 @@ def observe_page(page: Any, seq: int) -> Snapshot:
 
     refs: list[RefItem] = []
     for it in raw["items"]:
-        # [TODO 2.2] Bỏ phần tử tàng hình (opacity < 0.05).
+        # Bỏ phần tử tàng hình (opacity < 0.05).
         if float(it.get("opacity", 1.0)) < INVISIBLE_OPACITY:
             continue
         refs.append({
