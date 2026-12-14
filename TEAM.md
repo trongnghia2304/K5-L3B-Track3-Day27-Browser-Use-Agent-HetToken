@@ -1,12 +1,8 @@
-# Tên nhóm: <Điền tên đội của bạn>
+# Team: HetToken
 
-> Điền đủ 3 thành viên của nhóm, rồi `commit` và `push` lên nhánh mặc định **trước khi** đăng ký đội trên cổng nộp bài.
+## Thành viên
+- <Mã học viên> | <Họ và tên> | <email VinUni hoặc Gmail>
+- 2A202603839 | Võ Hồng Lương | 26ai.luongvh@vinuni.edu.vn
+- 2A202603835 | Nguyễn Trọng Nghĩa | 26ai.nghiant4@vinuni.edu.vn
+- 2A202603967 | Trần Thị Hồng Gấm | 26ai.gamtth@vinuni.edu.vn
 
-- Dùng đúng **email `@vinuni.edu.vn`** và **mã học viên** trong danh sách lớp.
-- Mỗi học viên chỉ thuộc 1 đội.
-
-| Họ tên | Email @vinuni.edu.vn | Mã học viên |
-|---|---|---|
-| Thành viên 1 | | |
-| Thành viên 2 | | |
-| Thành viên 3 | | |
