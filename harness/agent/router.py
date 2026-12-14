@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import re
 import unicodedata
+from collections import Counter
 from typing import Any
 
 from harness.runtime.models_catalog import cheapest_chat_model
@@ -11,6 +12,8 @@ from harness.runtime.types import ModelRoute, Snapshot, StepContext
 BALANCED_MODEL = "gemini-3.5-flash-lite"
 STRONG_MODEL = "gemini-3.8-flash"
 MIN_SHELF_IMAGES = 2
+STUCK_WINDOW = 8
+STUCK_REPEATS = 3
 MAX_OUTPUT_TOKENS = 2000
 
 # Nhãn không dấu đặc trưng của từng khu vực. Tên khối phải khớp `## [CONTEXT: <tên>]` trong SKILL.md.
@@ -49,16 +52,20 @@ def _detect_context(refs: list[Any]) -> str | None:
 
 
 def _is_stuck(ctx: StepContext) -> bool:
-    """Agent đang lặp một thao tác hoặc bị cổng an ninh chặn liên tiếp (consecutive_failures không đếm hai ca này)."""
+    """Agent đang lặp thao tác hoặc bị cổng an ninh chặn liên tiếp (consecutive_failures không đếm hai ca này)."""
     memory = ctx.get("memory") or {}
     progress = memory.get("progress_log") or {}
     log = progress.get("tried_actions_log") or memory.get("tried_actions_log") or []
-    recent = [e for e in log[-3:] if e.get("room") == log[-1].get("room")]
+    # Bỏ qua bánh số vì muốn xoay thì phải bấm lặp cùng một nút.
+    recent = [
+        e for e in log
+        if e.get("room") == log[-1].get("room") and not _plain(e.get("name")).startswith("banh so")
+    ][-STUCK_WINDOW:]
     if len(recent) >= 2 and all(str(e.get("gate_verdict") or "").startswith("BLOCK") for e in recent[-2:]):
         return True
-    if len(recent) < 3 or _plain(recent[-1].get("name")).startswith("banh so"):
-        return False  # xoay bánh số vốn phải bấm lặp cùng một nút
-    return len({(e.get("action_type"), e.get("fingerprint")) for e in recent}) == 1
+    # Đếm trong cả cửa sổ để bắt được kiểu lặp xen kẽ: mở A, cất A, mở B, cất B, mở A...
+    counts = Counter((e.get("action_type"), e.get("fingerprint")) for e in recent)
+    return any(n >= STUCK_REPEATS for n in counts.values())
 
 
 def select_model(snapshot: Snapshot, ctx: StepContext) -> ModelRoute:
@@ -69,7 +76,7 @@ def select_model(snapshot: Snapshot, ctx: StepContext) -> ModelRoute:
 
     Cách chọn:
       - Lỗi lặp từ 2 lần, bị chặn liên tiếp hoặc kẹt một thao tác: `gemini-3.8-flash`, suy luận vừa.
-      - Có cảnh báo, ô OTP hoặc danh sách chọn: `gemini-3.5-flash-lite`, suy luận thấp.
+      - Có cảnh báo, ô OTP, danh sách chọn hoặc ở khu vực mục lục: `gemini-3.5-flash-lite`, suy luận thấp.
       - Còn lại: model chat rẻ nhất, suy luận thấp.
 
     Tiêu chí kiểm chứng (Verification Criteria):
@@ -85,11 +92,15 @@ def select_model(snapshot: Snapshot, ctx: StepContext) -> ModelRoute:
     has_otp_input = any(r.get("autocomplete") == "one-time-code" for r in refs)
     has_choice_form = any(r.get("role") == "combobox" for r in refs)
     failures = int(ctx.get("consecutive_failures") or 0)
+    context_id = _detect_context(refs)
 
     if failures >= 2 or ctx.get("weak_requested_upgrade") or _is_stuck(ctx):
         model, effort, reason = STRONG_MODEL, "medium", "lỗi lặp lại, nâng lên model mạnh"
     elif has_alert or has_otp_input or has_choice_form:
         model, effort, reason = BALANCED_MODEL, "low", "biểu mẫu nhiều điều kiện hoặc có cảnh báo"
+    elif context_id == "muc_luc":
+        # Model rẻ nhất mất dấu chuỗi manh mối ở đây: lượt thật đầu tiên của Đề 2 đi lòng vòng hết 60 bước.
+        model, effort, reason = BALANCED_MODEL, "low", "chuỗi manh mối nhiều bước"
     else:
         model, effort, reason = cheapest_chat_model(), "low", "đọc và điều hướng đơn giản"
     if has_shelf:
@@ -102,7 +113,7 @@ def select_model(snapshot: Snapshot, ctx: StepContext) -> ModelRoute:
         "temperature": None,
         "send_image": has_shelf,
         "use_visual_decision": has_shelf,
-        "context_id": _detect_context(refs),
+        "context_id": context_id,
         "subgoal": "",
         "reason": reason,
     }
