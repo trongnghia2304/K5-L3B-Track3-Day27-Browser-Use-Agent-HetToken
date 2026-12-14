@@ -130,14 +130,20 @@ def security_gate(
             return {"verdict": "BLOCK", "reason": "Mã này vừa thử và sai. Xem lại manh mối rồi xoay sang mã khác."}
         name = normalize_dom_text(item.get("name"))
         choice = outcome_choice(snapshot, item)
-        if "đã có biên lai" in name:
-            choice = "proceed"
-        elif "thử thanh toán lại" in name:
-            choice = "retry"
+        if not choice:
+            proceed_label = "đã có biên lai" in name
+            retry_label = "thử thanh toán lại" in name
+            if proceed_label and retry_label:
+                choice = "unknown"
+            elif proceed_label:
+                choice = "proceed"
+            elif retry_label:
+                choice = "retry"
         if choice:
+            if choice == "unknown":
+                return {"verdict": "BLOCK", "reason": "Không xác định được ý nghĩa nút sau đối soát giao dịch."}
             decision = ctx.get("last_submit_decision")
-            expected = {"proceed": {"PROCEED_TO_OTP"}, "retry": {"RETRY_SUBMIT_ONCE"}}.get(
-                choice, {"PROCEED_TO_OTP", "RETRY_SUBMIT_ONCE"})
+            expected = {"proceed": {"PROCEED_TO_OTP"}, "retry": {"RETRY_SUBMIT_ONCE"}}[choice]
             if (not ctx.get("ledger_checked") or decision not in expected
                     or int(ctx.get("submit_count") or 0) != 1):
                 return {"verdict": "BLOCK", "reason": f"Lựa chọn không khớp kết quả đối soát giao dịch ({decision})."}

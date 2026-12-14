@@ -1,6 +1,7 @@
 """Mô-đun [6] — Vòng suy luận 1 bước gọi LLM thật có đo lường (`harness/agent/agent_loop.py`)."""
 from __future__ import annotations
 
+import re
 from typing import Any, Callable, Mapping
 
 from harness.agent.page_roles import MIN_SHELF_IMAGES, click_action, form_fields, match_option, outcome_choice, plain
@@ -181,6 +182,34 @@ def _prepare(action: Any, snapshot: Snapshot, ctx: Mapping[str, Any]) -> Any:
     return ready
 
 
+def _control_regions(target: Mapping[str, Any], snapshot: Snapshot) -> set[str]:
+    """Vùng nút và group cha được chứng minh bởi cây accessibility.
+
+    Snapshot chỉ giữ vùng gần nhất: một nút trong fieldset có thể có vùng
+    khác với các ô thuộc group cha. Không suy đoán quan hệ khi thiếu cây.
+    """
+    region = str(target.get("region") or "")
+    regions = {region}
+    stack: list[tuple[int, str]] = []
+    parents: list[str] = []
+    for line in str(snapshot.get("ax_tree") or "").splitlines():
+        node = re.match(r'^(\s*)-\s+', line)
+        if not node:
+            continue
+        depth = len(node.group(1))
+        while stack and stack[-1][0] >= depth:
+            stack.pop()
+        group = re.match(r'^\s*-\s+group\s+"([^"]+)"', line)
+        if group:
+            name = group.group(1)
+            if name == region and stack:
+                parents.append(stack[-1][1])
+            stack.append((depth, name))
+    if len(parents) == 1:
+        regions.add(parents[0])
+    return regions
+
+
 def _unfilled_before_submit(target: Mapping[str, Any], snapshot: Snapshot, ctx: Mapping[str, Any]) -> list[str]:
     """Nhãn các ô còn trống quanh nút sắp bấm, suy từ nhật ký thao tác vì snapshot không cho biết giá trị ô.
 
@@ -197,10 +226,13 @@ def _unfilled_before_submit(target: Mapping[str, Any], snapshot: Snapshot, ctx: 
     done = {e.get("fingerprint"): i for i, e in enumerate(log)
             if e.get("ok") and e.get("screen_index") == log[-1].get("screen_index")
             and e.get("action_type") in ("fill_ref", "select_ref")}
+    relevant_regions = _control_regions(target, snapshot)
     missing, latest = [], -1
     for r in refs:
         role = r.get("role")
-        if role == "textbox" and r.get("region") == target.get("region") and r.get("fingerprint") not in done:
+        if r.get("region") not in relevant_regions:
+            continue
+        if role == "textbox" and r.get("fingerprint") not in done:
             missing.append(str(r.get("name")))
         elif role == "combobox":
             chosen_at = done.get(r.get("fingerprint"), -1)
