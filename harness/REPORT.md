@@ -17,8 +17,8 @@
 
 ### Vòng suy luận và quy trình vận hành — `agent/agent_loop.py`, `SKILL.md`
 
-- **Quyết định:** Việc chỉ có một cách làm đúng thì code làm luôn: chép dữ kiện đã xác thực, xoay mã, bấm lựa chọn khớp với Sổ. Phần còn lại gọi model một lượt, kiểm hành động bằng code, sai thì hỏi lại đúng một lần kèm lý do. Nếu chọn nhầm ấn bản hoặc cặp bao gói, agent ghi lại, loại lựa chọn đó rồi thử tiếp. `SKILL.md` mô tả đồ vật theo công dụng và không ghi đáp án.
-- **Đánh đổi:** Code nhiều hơn (3 file phụ `page_roles.py`, `shelf_lock.py`, `chamber.py`) và phụ thuộc vào cấu trúc trang. Đổi lại agent gọi model ít hơn và ít lặp vòng.
+- **Quyết định:** Việc chỉ có một cách làm đúng thì code làm luôn: chép dữ kiện đã xác thực, xoay mã, bấm lựa chọn khớp với Sổ. Phần còn lại gọi model một lượt, kiểm hành động bằng code, sai thì hỏi lại đúng một lần kèm lý do. Nếu chọn nhầm ấn bản hoặc cặp bao gói, agent ghi lại, loại lựa chọn đó rồi thử tiếp. Ở trạm điều khiển, nếu model mạnh (được xem cả ảnh chụp có ẩm kế) vẫn không suy ra được cặp đúng, code thử lần lượt các cặp chưa thử, vì xác nhận sai ở đây không bị phạt. `SKILL.md` mô tả đồ vật theo công dụng và không ghi đáp án.
+- **Đánh đổi:** Code nhiều hơn (3 file phụ `page_roles.py`, `shelf_lock.py`, `chamber.py`) và phụ thuộc vào cấu trúc trang. Thử lần lượt tốn thêm bước khi quy chế khó. Đổi lại agent gọi model ít hơn và ít lặp vòng.
 
 ### An ninh và thực thi — `agent/security_gate.py`, `agent/browser_tools.py`
 
@@ -34,6 +34,7 @@
 | `public_case_2` | **Bản hoàn thiện** | 12/12 | 1,00 / 1,00 / 1,00 / 1,00 | 64.876 | 0,0236 | 0,20 | 105,0 (100 + thưởng 5) |
 
 - Đo ngày 14/12/2026 bằng `simulation.grade_local`, 3 lượt model thật mỗi dòng. Bản nền ở commit `fd439e4`, bản hoàn thiện ở commit `f21271d`. Token và chi phí là trung bình mỗi lượt.
+- Bản nộp `6d8e9c4` chỉ thêm cách dự phòng ở trạm điều khiển và sửa chú thích, nên không chấm lại. Trên hai đề công khai, cách dự phòng này không được dùng tới vì cặp đầu tiên đã đúng.
 - Bản nền có lượt dài hơn 240 giây, nên đội nâng giới hạn thời gian mỗi lượt lên 900 giây như máy chấm, ở cả ba dòng. Công thức chấm giữ nguyên.
 - Đây là điểm tự chấm. Bản chính thức đổi giá trị và bộ ảnh nên điểm có thể khác.
 
